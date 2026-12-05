@@ -1,27 +1,54 @@
-// Package providers builds the registry of the API providers club ships: cue, grok_bot and groq, all through one
-// HTTP client and its proxy. The browser providers (muse, dots, claude_duet) are not in this version. Both shells
-// build their registry here.
+// Package providers builds the registry of the API providers club ships: cue, grok_bot and groq, and muse2api when
+// its server's address is configured, all through one HTTP client and its proxy. In standalone serve the browser
+// providers (muse, claude_duet, gemini_tasks, dots, chatgpt_work, chatgpt_chat) are registered when a local browser
+// is configured: Orca's built-in browser (PERSONAL_AGENT_CLUB_ORCA_BROWSER) and/or ego-browser
+// (PERSONAL_AGENT_CLUB_LOCAL_EGO). After every built-in provider come the out-of-process plugins found in
+// Config.PluginPaths (PERSONAL_AGENT_CLUB_PLUGINS, and the Persona shell's own plugins directory): each is started and
+// registered through internal/plugin, never in the place of a built-in provider, and one that cannot be is logged and
+// left out. Both shells build their registry here.
 package providers
 
 import (
+	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
-	"github.com/nwverse/personal-agent-club/internal/provider"
-	"github.com/nwverse/personal-agent-club/internal/provider/cue"
-	"github.com/nwverse/personal-agent-club/internal/provider/echo"
-	"github.com/nwverse/personal-agent-club/internal/provider/grokbot"
-	"github.com/nwverse/personal-agent-club/internal/provider/groq"
-	"github.com/nwverse/personal-agent-club/internal/provider/web"
+	"github.com/nwverse/ensemble/internal/plugin"
+	"github.com/nwverse/ensemble/internal/provider"
+	"github.com/nwverse/ensemble/internal/provider/browser"
+	"github.com/nwverse/ensemble/internal/provider/cue"
+	"github.com/nwverse/ensemble/internal/provider/echo"
+	"github.com/nwverse/ensemble/internal/provider/grokbot"
+	"github.com/nwverse/ensemble/internal/provider/groq"
+	"github.com/nwverse/ensemble/internal/provider/muse2api"
+	"github.com/nwverse/ensemble/internal/provider/web"
 )
 
 // Environment variables Config reads.
 const (
-	EnvProxy     = "PERSONAL_AGENT_CLUB_PROXY"
-	EnvGroqModel = "PERSONAL_AGENT_CLUB_GROQ_MODEL"
+	EnvProxy         = "PERSONAL_AGENT_CLUB_PROXY"
+	EnvGroqModel     = "PERSONAL_AGENT_CLUB_GROQ_MODEL"
+	EnvMuse2APIURL   = "PERSONAL_AGENT_CLUB_MUSE2API_URL"
+	EnvMuse2APIModel = "PERSONAL_AGENT_CLUB_MUSE2API_MODEL"
+	EnvLocalEgo      = "PERSONAL_AGENT_CLUB_LOCAL_EGO"
+	EnvOrcaBrowser   = "PERSONAL_AGENT_CLUB_ORCA_BROWSER"
+	// EnvPlugins is a list of plugin paths, separated as PATH is (filepath.SplitList): each a plugin.json, a
+	// directory holding one, or a directory of plugin directories (plugin.Discover).
+	EnvPlugins = "PERSONAL_AGENT_CLUB_PLUGINS"
+	// EnvPluginSandbox set to "required" refuses to start a plugin this system cannot confine (Config.RequirePluginSandbox,
+	// plugin.Options.RequireSandbox); otherwise such a plugin runs unconfined, with a warning.
+	EnvPluginSandbox = "PERSONAL_AGENT_CLUB_PLUGIN_SANDBOX"
 )
+
+// pluginStartBudget bounds starting every plugin at once (each handshake is bounded by plugin.Options.StartTimeout
+// too): a plugin that hangs delays the club's start by this much at most, then is left out.
+const pluginStartBudget = 30 * time.Second
 
 // Config configures the providers.
 type Config struct {
@@ -30,20 +57,71 @@ type Config struct {
 	Proxy string
 	// GroqModel is the model Groq accounts ask; "" is groq.DefaultModel.
 	GroqModel string
+	// Muse2APIURL is the address of the owner's muse2api server; "" leaves muse2api out (listed as unavailable).
+	Muse2APIURL string
+	// Muse2APIModel is the model muse2api accounts ask; "" is muse2api.DefaultModel.
+	Muse2APIModel string
 	// Client, when set, is the HTTP client every provider request goes through instead of one built for Proxy (the
 	// Persona shell hands the hub's, which goes out through the sandbox's egress proxy). Redirects are refused either
 	// way. Proxy must then be "".
 	Client *http.Client
 	// DemoEcho adds the in-memory echo provider (demos and tests only).
 	DemoEcho bool
+	// LocalEgo, when non-empty ("1" for default ego-browser or an explicit binary path), registers the browser-backed
+	// providers (muse, claude_duet, gemini_tasks, dots, chatgpt_work, chatgpt_chat) via LocalEgoDriver in standalone serve mode.
+	LocalEgo string
+	// OrcaBrowser, when "1"/"true", registers the browser-backed providers on Orca's built-in browser (backend
+	// "orca-browser", machine "orca-local") reached through <ORCA_USER_DATA_PATH>/orca-runtime.json: no ego lite
+	// needed. "auto" does so only when that runtime file exists at startup. With LocalEgo too, accounts are routed
+	// by their credential's backend (MultiDriver), Orca being the default for credentials that name none.
+	OrcaBrowser string
+	// OrcaUserDataPath is Orca's user data directory ("" for $ORCA_USER_DATA_PATH or the platform default).
+	OrcaUserDataPath string
+	// PluginPaths are where out-of-process plugins are looked for (plugin.Discover); none, no plugins.
+	PluginPaths []string
+	// HostVersion is Ensemble's version, told to every plugin in its handshake.
+	HostVersion string
+	// Log receives what goes wrong with a plugin (it is then left out) and the plugins' own messages; nil:
+	// slog.Default().
+	Log *slog.Logger
+	// PluginEnv are extra "KEY=value" pairs every plugin is started with, on top of the few variables a plugin
+	// inherits from Ensemble's environment (internal/plugin). With Proxy, Registry adds the proxy itself.
+	PluginEnv []string
+	// PluginProtect are paths no plugin may reach (plugin.Options.Protect): the data directory and the credential
+	// key's directory when known. The Persona directory (~/.persona) is always added.
+	PluginProtect []string
+	// RequirePluginSandbox refuses to start a plugin this system cannot confine (plugin.Options.RequireSandbox).
+	RequirePluginSandbox bool
 }
 
 // FromEnv is the configuration in the environment.
 func FromEnv() Config {
-	return Config{Proxy: strings.TrimSpace(os.Getenv(EnvProxy)), GroqModel: strings.TrimSpace(os.Getenv(EnvGroqModel))}
+	return Config{
+		Proxy:         strings.TrimSpace(os.Getenv(EnvProxy)),
+		GroqModel:     strings.TrimSpace(os.Getenv(EnvGroqModel)),
+		Muse2APIURL:   strings.TrimSpace(os.Getenv(EnvMuse2APIURL)),
+		Muse2APIModel: strings.TrimSpace(os.Getenv(EnvMuse2APIModel)),
+		LocalEgo:      strings.TrimSpace(os.Getenv(EnvLocalEgo)),
+		OrcaBrowser:   strings.TrimSpace(os.Getenv(EnvOrcaBrowser)),
+		PluginPaths:   splitPaths(os.Getenv(EnvPlugins)),
+
+		RequirePluginSandbox: strings.EqualFold(strings.TrimSpace(os.Getenv(EnvPluginSandbox)), "required"),
+	}
 }
 
-// Registry is a registry with the API providers.
+// splitPaths is a PATH-style list, each entry trimmed, empty ones dropped.
+func splitPaths(v string) []string {
+	var out []string
+	for _, p := range filepath.SplitList(v) {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// Registry is a registry with the API providers, then the plugins. A muse2api address that is not an http(s) URL is
+// an error; a plugin that cannot be started or registered never is (it is logged and left out).
 func Registry(c Config) (*provider.Registry, error) {
 	var client *http.Client
 	switch {
@@ -62,8 +140,110 @@ func Registry(c Config) (*provider.Registry, error) {
 		grokbot.New(grokbot.Options{Client: client}),
 		groq.New(groq.Options{Client: client, Model: c.GroqModel}),
 	)
+	if c.Muse2APIURL != "" {
+		m, err := muse2api.New(muse2api.Options{Client: client, URL: c.Muse2APIURL, Model: c.Muse2APIModel})
+		if err != nil {
+			return nil, err
+		}
+		r.Register(m)
+	}
+	var drivers []browser.Driver
+	if orcaEnabled(c) {
+		drivers = append(drivers, browser.NewOrcaDriver(c.OrcaUserDataPath))
+	}
+	if v := strings.TrimSpace(c.LocalEgo); v != "" && v != "0" && !strings.EqualFold(v, "false") {
+		bin := ""
+		if v != "1" && !strings.EqualFold(v, "true") {
+			bin = v
+		}
+		drivers = append(drivers, &browser.LocalEgoDriver{Bin: bin})
+	}
+	if len(drivers) > 0 {
+		var drv browser.Driver = drivers[0]
+		if len(drivers) > 1 {
+			drv = browser.NewMultiDriver(drivers...)
+		}
+		for _, site := range []browser.Site{browser.SiteMuse, browser.SiteClaudeDuet, browser.SiteGeminiTasks} {
+			r.Register(browser.New(site, drv))
+		}
+		for _, a := range browser.NewChatGPTGroup(drv) {
+			r.Register(a)
+		}
+	}
+	registerPlugins(r, c)
 	if c.DemoEcho {
 		r.Register(echo.New())
 	}
 	return r, nil
+}
+
+// registerPlugins starts the plugins in c.PluginPaths and adds them to r (plugin.Register, which refuses a
+// built-in provider's name). Every error is logged and the plugin it concerns left out: a broken plugin must not
+// keep the club, and the owner's built-in providers, from starting.
+func registerPlugins(r *provider.Registry, c Config) {
+	if len(c.PluginPaths) == 0 {
+		return
+	}
+	log := c.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	specs, errs := plugin.Discover(c.PluginPaths...)
+	for _, err := range errs {
+		log.Warn("plugin left out", "err", err)
+	}
+	if len(specs) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), pluginStartBudget)
+	defer cancel()
+	opts := plugin.Options{HostVersion: c.HostVersion, Log: log, Env: pluginEnv(c), Protect: pluginProtect(c),
+		RequireSandbox: c.RequirePluginSandbox}
+	for _, err := range plugin.Register(ctx, r, specs, opts) {
+		log.Warn("plugin left out", "err", err)
+	}
+}
+
+// pluginEnv is the extra environment of every plugin: c.PluginEnv, then, when the club goes out through its own
+// Proxy, that proxy, so that a plugin's requests leave the way the built-in providers' do. Both spellings are set,
+// since programs differ in which one they read; NO_PROXY is emptied because Proxy, unlike the environment's
+// proxy, has no exceptions. A plugin that speaks only HTTP(S) proxies cannot use a socks5:// one: that is the
+// plugin's to say. With a handed Client (the Persona shell) the host passes what it needs through PluginEnv.
+func pluginEnv(c Config) []string {
+	env := slices.Clone(c.PluginEnv)
+	if c.Client == nil && c.Proxy != "" {
+		p := strings.TrimSpace(c.Proxy)
+		for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+			env = append(env, k+"="+p)
+		}
+		env = append(env, "NO_PROXY=", "no_proxy=")
+	}
+	return env
+}
+
+// pluginProtect are the paths no plugin may reach: c.PluginProtect and the Persona directory (~/.persona), where the
+// hub keeps its own state and sockets.
+func pluginProtect(c Config) []string {
+	out := slices.Clone(c.PluginProtect)
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		out = append(out, filepath.Join(home, ".persona"))
+	}
+	return out
+}
+
+// orcaEnabled reads Config.OrcaBrowser: "1"/"true" on, "auto" on when Orca's runtime file is there now, anything
+// else off.
+func orcaEnabled(c Config) bool {
+	switch v := strings.ToLower(strings.TrimSpace(c.OrcaBrowser)); v {
+	case "1", "true", "on", "yes":
+		return true
+	case "auto":
+		dir := c.OrcaUserDataPath
+		if dir == "" {
+			dir = browser.OrcaUserDataPath()
+		}
+		_, err := os.Stat(filepath.Join(dir, browser.OrcaRuntimeFile))
+		return err == nil
+	}
+	return false
 }

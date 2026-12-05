@@ -14,15 +14,15 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/nwverse/personal-agent-club/internal/protocol"
+	"github.com/nwverse/ensemble/internal/protocol"
 )
 
 // schemaVersion is the SQLite schema's version (PRAGMA user_version).
-const schemaVersion = 1
+const schemaVersion = 2
 
 // The tables and columns are the Lark gateway's agent_* tables, so an import can be checked row for row. Booleans
 // are 0/1, JSON is text, the Postgres tsvector is an FTS5 index over search_text and the pre-split cjk_tokens.
-// assistant_control and show_quota are club's own.
+// assistant_control, show_quota, quota_display and name_source are club's own.
 const schema = `
 CREATE TABLE IF NOT EXISTS agent_accounts (
   account_id text PRIMARY KEY NOT NULL,
@@ -36,7 +36,9 @@ CREATE TABLE IF NOT EXISTS agent_accounts (
   created_at integer NOT NULL,
   updated_at integer NOT NULL,
   assistant_control text NOT NULL DEFAULT 'off',
-  show_quota integer NOT NULL DEFAULT 0
+  show_quota integer NOT NULL DEFAULT 0,
+  quota_display text NOT NULL DEFAULT '',
+  name_source text NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS agent_sessions (
   session_key text PRIMARY KEY NOT NULL,
@@ -55,7 +57,9 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
   is_hidden integer DEFAULT 0 NOT NULL,
   preview_text text DEFAULT '' NOT NULL,
   preview_is_mine integer DEFAULT 0 NOT NULL,
-  updated_at integer NOT NULL
+  updated_at integer NOT NULL,
+  platform_unread integer DEFAULT -1 NOT NULL,
+  platform_unread_at integer DEFAULT 0 NOT NULL
 );
 CREATE INDEX IF NOT EXISTS agent_sessions_rank_idx
   ON agent_sessions (on_top_rank_time_ms DESC, rank_time_ms DESC, session_key DESC);
@@ -103,11 +107,33 @@ CREATE TABLE IF NOT EXISTS club_settings (
   key text PRIMARY KEY NOT NULL,
   value text NOT NULL
 );
+CREATE TABLE IF NOT EXISTS agent_follow_leases (
+  lease_id text PRIMARY KEY NOT NULL,
+  account_id text NOT NULL,
+  session_key text NOT NULL,
+  created_at integer NOT NULL,
+  expires_at integer NOT NULL,
+  max_turns integer NOT NULL,
+  used_turns integer NOT NULL DEFAULT 0,
+  allow_background integer NOT NULL DEFAULT 0,
+  revoked_at integer NOT NULL DEFAULT 0,
+  revoke_reason text NOT NULL DEFAULT '',
+  note text NOT NULL DEFAULT '',
+  updated_at integer NOT NULL
+);
+CREATE INDEX IF NOT EXISTS agent_follow_leases_account_idx ON agent_follow_leases (account_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS agent_follow_leases_session_idx ON agent_follow_leases (session_key, created_at DESC);
 `
 
 // SQLite is a Store in one SQLite file (WAL).
 type SQLite struct {
 	db *sql.DB
+	// selectAccount is the column list accounts are read with: accountColumns, or, for a store opened read-only
+	// before a writer added name_source (0.6.0's), the same with '' in its place.
+	selectAccount string
+	// selectSession is the column list sessions are read with: sessionColumns, or, for a store opened read-only before
+	// a writer added the platform unread columns (0.7.33's), the same with "unknown" in their place.
+	selectSession string
 }
 
 var _ Store = (*SQLite)(nil)
@@ -123,7 +149,15 @@ func OpenSQLite(path string) (*SQLite, error) {
 	}
 	_ = f.Close()
 	q := url.Values{}
-	for _, p := range []string{"busy_timeout(10000)", "journal_mode(WAL)", "synchronous(NORMAL)"} {
+	for _, p := range []string{
+		"busy_timeout(10000)",
+		"journal_mode(WAL)",
+		"synchronous(NORMAL)",
+		"cache_size(-512)",
+		"temp_store(FILE)",
+		"mmap_size(0)",
+		"wal_autocheckpoint(256)",
+	} {
 		q.Add("_pragma", p)
 	}
 	q.Set("_txlock", "immediate")
@@ -133,7 +167,7 @@ func OpenSQLite(path string) (*SQLite, error) {
 	}
 	// One connection: writes are serialized in-process, and another process (an import) waits on busy_timeout.
 	db.SetMaxOpenConns(1)
-	s := &SQLite{db: db}
+	s := &SQLite{db: db, selectAccount: accountColumns, selectSession: sessionColumns}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("open %s: %w", path, err)
@@ -150,8 +184,15 @@ func OpenSQLiteReadOnly(path string, immutable bool) (*SQLite, error) {
 		return nil, err
 	}
 	q := url.Values{}
-	q.Add("_pragma", "busy_timeout(10000)")
-	q.Add("_pragma", "query_only(1)")
+	for _, p := range []string{
+		"busy_timeout(10000)",
+		"query_only(1)",
+		"cache_size(-256)",
+		"temp_store(FILE)",
+		"mmap_size(0)",
+	} {
+		q.Add("_pragma", p)
+	}
 	q.Set("mode", "ro")
 	if immutable {
 		q.Set("immutable", "1")
@@ -170,7 +211,25 @@ func OpenSQLiteReadOnly(path string, immutable bool) (*SQLite, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("open %s: schema version %d, this program reads %d", path, version, schemaVersion)
 	}
-	return &SQLite{db: db}, nil
+	s := &SQLite{db: db, selectAccount: accountColumns, selectSession: sessionColumns}
+	named, err := s.hasNameSource()
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	if !named {
+		// Not migrated yet (read-only never migrates): read every account's name source as "" (legacy).
+		s.selectAccount = strings.Replace(accountColumns, "name_source", "'' AS name_source", 1)
+	}
+	platform, err := s.hasPlatformUnread()
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	if !platform {
+		s.selectSession = strings.NewReplacer("s.platform_unread_at", "0", "s.platform_unread", "-1").Replace(sessionColumns)
+	}
+	return s, nil
 }
 
 func (s *SQLite) migrate() error {
@@ -184,8 +243,55 @@ func (s *SQLite) migrate() error {
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
 	}
-	_, err := s.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion))
+	if version == 1 {
+		if _, err := s.db.Exec(`ALTER TABLE agent_accounts ADD COLUMN quota_display text NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	// name_source is added without a version bump, so an older program (0.6.0, schema 2) still opens the store: it
+	// ignores the column, and a row it writes anew reads "" again, which core settles on the next sync. Rows from
+	// before keep "" too.
+	named, err := s.hasNameSource()
+	if err != nil {
+		return err
+	}
+	if !named {
+		if _, err := s.db.Exec(`ALTER TABLE agent_accounts ADD COLUMN name_source text NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	// The service's own unread state (platform_unread: -1 unknown) is added the same way, without a version bump: an
+	// older program ignores the columns, and a session it writes anew reads "unknown" until the next list.
+	platform, err := s.hasPlatformUnread()
+	if err != nil {
+		return err
+	}
+	if !platform {
+		for _, q := range []string{
+			`ALTER TABLE agent_sessions ADD COLUMN platform_unread integer NOT NULL DEFAULT -1`,
+			`ALTER TABLE agent_sessions ADD COLUMN platform_unread_at integer NOT NULL DEFAULT 0`,
+		} {
+			if _, err := s.db.Exec(q); err != nil {
+				return err
+			}
+		}
+	}
+	_, err = s.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion))
 	return err
+}
+
+// hasPlatformUnread says whether agent_sessions has the platform_unread columns.
+func (s *SQLite) hasPlatformUnread() (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info('agent_sessions') WHERE name IN ('platform_unread', 'platform_unread_at')`).Scan(&n)
+	return n == 2, err
+}
+
+// hasNameSource says whether agent_accounts has the name_source column.
+func (s *SQLite) hasNameSource() (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info('agent_accounts') WHERE name = 'name_source'`).Scan(&n)
+	return n > 0, err
 }
 
 // Close closes the database.
@@ -231,7 +337,7 @@ func boolInt(b bool) int {
 }
 
 const accountColumns = `account_id, provider, display_name, status, external_account_id, last_synced_at, last_error,
-  assistant_control, show_quota, created_at, updated_at`
+  assistant_control, show_quota, quota_display, created_at, updated_at, name_source`
 
 type scanner interface{ Scan(dest ...any) error }
 
@@ -241,13 +347,13 @@ func scanAccount(r scanner) (Account, error) {
 	var synced sql.NullInt64
 	var show int
 	err := r.Scan(&a.AccountID, &a.Provider, &a.DisplayName, &a.Status, &ext, &synced, &lastErr, &a.AssistantControl,
-		&show, &a.CreatedAt, &a.UpdatedAt)
+		&show, &a.QuotaDisplay, &a.CreatedAt, &a.UpdatedAt, &a.NameSource)
 	a.ExternalAccountID, a.LastError, a.LastSyncedAt, a.ShowQuota = ext.String, lastErr.String, synced.Int64, show != 0
 	return a, err
 }
 
 func (s *SQLite) ListAccounts(ctx context.Context) ([]Account, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+accountColumns+` FROM agent_accounts WHERE status <> 'removed'
+	rows, err := s.db.QueryContext(ctx, `SELECT `+s.selectAccount+` FROM agent_accounts WHERE status <> 'removed'
 		ORDER BY created_at, account_id`)
 	if err != nil {
 		return nil, err
@@ -265,7 +371,7 @@ func (s *SQLite) ListAccounts(ctx context.Context) ([]Account, error) {
 }
 
 func (s *SQLite) Account(ctx context.Context, id string) (Account, bool, error) {
-	a, err := scanAccount(s.db.QueryRowContext(ctx, `SELECT `+accountColumns+` FROM agent_accounts
+	a, err := scanAccount(s.db.QueryRowContext(ctx, `SELECT `+s.selectAccount+` FROM agent_accounts
 		WHERE account_id = ? AND status <> 'removed'`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Account{}, false, nil
@@ -279,26 +385,47 @@ func putAccount(ctx context.Context, q querier, a Account) error {
 		control = "off"
 	}
 	_, err := q.ExecContext(ctx, `INSERT OR REPLACE INTO agent_accounts (`+accountColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, a.AccountID, a.Provider, a.DisplayName, a.Status,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, a.AccountID, a.Provider, a.DisplayName, a.Status,
 		nullString(a.ExternalAccountID), nullInt(a.LastSyncedAt), nullString(a.LastError), control,
-		boolInt(a.ShowQuota), a.CreatedAt, a.UpdatedAt)
+		boolInt(a.ShowQuota), a.QuotaDisplay, a.CreatedAt, a.UpdatedAt, a.NameSource)
 	return err
 }
 
 func (s *SQLite) InsertAccount(ctx context.Context, a Account) error { return putAccount(ctx, s.db, a) }
 
+// UpdateAccountIf applies p only while the row still has m's display name and name source, in one statement; ok
+// says whether it did.
+func (s *SQLite) UpdateAccountIf(ctx context.Context, id string, m AccountMatch, p AccountPatch, now int64) (bool, error) {
+	err := s.updateAccount(ctx, id, p, now, " AND display_name = ? AND name_source = ?", m.DisplayName, m.NameSource)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func (s *SQLite) UpdateAccount(ctx context.Context, id string, p AccountPatch, now int64) error {
+	return s.updateAccount(ctx, id, p, now, "")
+}
+
+func (s *SQLite) updateAccount(ctx context.Context, id string, p AccountPatch, now int64, where string, whereArgs ...any) error {
 	set := []string{"updated_at = ?"}
 	args := []any{now}
 	add := func(col string, v any) {
 		set = append(set, col+" = ?")
 		args = append(args, v)
 	}
-	if p.Status != nil {
+	switch {
+	case p.Status != nil && p.PreservePaused:
+		set = append(set, "status = CASE WHEN status = ? THEN status ELSE ? END")
+		args = append(args, protocol.AccountPaused, *p.Status)
+	case p.Status != nil:
 		add("status", *p.Status)
 	}
 	if p.DisplayName != nil {
 		add("display_name", *p.DisplayName)
+	}
+	if p.NameSource != nil {
+		add("name_source", *p.NameSource)
 	}
 	if p.LastSyncedAt != nil {
 		add("last_synced_at", nullInt(*p.LastSyncedAt))
@@ -312,8 +439,11 @@ func (s *SQLite) UpdateAccount(ctx context.Context, id string, p AccountPatch, n
 	if p.ShowQuota != nil {
 		add("show_quota", boolInt(*p.ShowQuota))
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE agent_accounts SET `+strings.Join(set, ", ")+` WHERE account_id = ?`,
-		append(args, id)...)
+	if p.QuotaDisplay != nil {
+		add("quota_display", *p.QuotaDisplay)
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE agent_accounts SET `+strings.Join(set, ", ")+` WHERE account_id = ?`+where,
+		append(append(args, id), whereArgs...)...)
 	if err != nil {
 		return err
 	}
@@ -333,7 +463,13 @@ func (s *SQLite) RemoveAccount(ctx context.Context, id string, deleteData bool, 
 			return ErrNotFound
 		}
 		if !deleteData {
+			if _, err := tx.ExecContext(ctx, `UPDATE agent_follow_leases SET revoked_at = ?1, revoke_reason = 'account_removed', updated_at = ?1 WHERE account_id = ?2 AND revoked_at = 0`, now, id); err != nil && !isNoFollowLeasesTable(err) {
+				return err
+			}
 			_, err := tx.ExecContext(ctx, `UPDATE agent_accounts SET status = 'removed', updated_at = ? WHERE account_id = ?`, now, id)
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM agent_follow_leases WHERE account_id = ?`, id); err != nil && !isNoFollowLeasesTable(err) {
 			return err
 		}
 		for _, q := range []string{
@@ -352,7 +488,7 @@ func (s *SQLite) RemoveAccount(ctx context.Context, id string, deleteData bool, 
 
 const sessionColumns = `s.session_key, s.account_id, s.provider, s.external_id, s.title, s.kind, s.parent_session_key,
   s.can_send, s.ref_json, s.rank_time_ms, s.on_top_rank_time_ms, s.unread_count, s.read_time_ms, s.is_hidden,
-  s.preview_text, s.preview_is_mine, s.updated_at`
+  s.preview_text, s.preview_is_mine, s.updated_at, s.platform_unread, s.platform_unread_at`
 
 func scanSession(r scanner) (Session, error) {
 	var x Session
@@ -360,9 +496,13 @@ func scanSession(r scanner) (Session, error) {
 	var ref string
 	var canSend, hidden, mine int
 	err := r.Scan(&x.SessionKey, &x.AccountID, &x.Provider, &x.ExternalID, &x.Title, &x.Kind, &parent, &canSend, &ref,
-		&x.RankTimeMs, &x.OnTopRankTimeMs, &x.UnreadCount, &x.ReadTimeMs, &hidden, &x.PreviewText, &mine, &x.UpdatedAt)
+		&x.RankTimeMs, &x.OnTopRankTimeMs, &x.UnreadCount, &x.ReadTimeMs, &hidden, &x.PreviewText, &mine, &x.UpdatedAt,
+		&x.PlatformUnread, &x.PlatformUnreadAt)
 	if err != nil {
 		return x, err
+	}
+	if x.PlatformUnreadKnown = x.PlatformUnread >= 0; !x.PlatformUnreadKnown {
+		x.PlatformUnread = 0
 	}
 	x.ParentSessionKey, x.CanSend, x.IsHidden, x.PreviewIsMine = parent.String, canSend != 0, hidden != 0, mine != 0
 	x.Ref, x.AvatarURL = readRef(ref)
@@ -399,12 +539,20 @@ func refJSON(ref map[string]string, avatar string) string {
 func putSession(ctx context.Context, q querier, x Session) error {
 	_, err := q.ExecContext(ctx, `INSERT OR REPLACE INTO agent_sessions (session_key, account_id, provider, external_id,
 		title, kind, parent_session_key, can_send, ref_json, rank_time_ms, on_top_rank_time_ms, unread_count,
-		read_time_ms, is_hidden, preview_text, preview_is_mine, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, x.SessionKey, x.AccountID, x.Provider, x.ExternalID,
+		read_time_ms, is_hidden, preview_text, preview_is_mine, updated_at, platform_unread, platform_unread_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, x.SessionKey, x.AccountID, x.Provider, x.ExternalID,
 		x.Title, x.Kind, nullString(x.ParentSessionKey), boolInt(x.CanSend), refJSON(x.Ref, x.AvatarURL), x.RankTimeMs,
 		x.OnTopRankTimeMs, x.UnreadCount, x.ReadTimeMs, boolInt(x.IsHidden), x.PreviewText, boolInt(x.PreviewIsMine),
-		x.UpdatedAt)
+		x.UpdatedAt, platformUnreadColumn(x), x.PlatformUnreadAt)
 	return err
+}
+
+// platformUnreadColumn is platform_unread's value: the count, or -1 when the service's unread state is unknown.
+func platformUnreadColumn(x Session) int {
+	if !x.PlatformUnreadKnown {
+		return -1
+	}
+	return max(x.PlatformUnread, 0)
 }
 
 func sessionByKey(ctx context.Context, q querier, key string) (Session, bool, error) {
@@ -428,11 +576,13 @@ func (s *SQLite) UpsertSessions(ctx context.Context, sessions []Session, now int
 			if !ok {
 				next.ReadTimeMs, next.UpdatedAt = max(now, in.RankTimeMs), now
 				next.OnTopRankTimeMs, next.UnreadCount, next.IsHidden, next.PreviewText, next.PreviewIsMine = 0, 0, false, "", false
+				newPlatformUnread(&next, now)
 			} else {
 				next = old
 				next.Title, next.Kind, next.ParentSessionKey, next.CanSend = in.Title, in.Kind, in.ParentSessionKey, in.CanSend
 				next.AvatarURL, next.Ref = in.AvatarURL, cloneRef(in.Ref)
 				next.RankTimeMs = max(old.RankTimeMs, in.RankTimeMs)
+				keepPlatformUnread(&next, in, now)
 				if !sessionChanged(old, next) {
 					continue
 				}
@@ -462,23 +612,40 @@ func scanMessage(r scanner) (Message, error) {
 	return m, nil
 }
 
-// putMessage upserts one message; it reports whether anything changed.
+// putMessage upserts one message; it reports whether anything changed. Scanning scalar columns directly avoids
+// json.Unmarshal + []Block allocations on every unchanged message across every sync poll.
 func putMessage(ctx context.Context, q querier, key string, m Message, now int64) (bool, error) {
 	m.SessionKey = key
-	old, err := scanMessage(q.QueryRowContext(ctx, `SELECT `+messageColumns+` FROM agent_messages
-		WHERE session_key = ? AND external_id = ?`, key, m.ExternalID))
+	var oldPos, oldCreated int64
+	var oldRole, oldBlocksJSON string
+	err := q.QueryRowContext(ctx, `SELECT position, role, blocks_json, create_time_ms FROM agent_messages
+		WHERE session_key = ? AND external_id = ?`, key, m.ExternalID).Scan(&oldPos, &oldRole, &oldBlocksJSON, &oldCreated)
 	exists := err == nil
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
 	if m.CreateTimeMs == 0 {
-		m.CreateTimeMs = now
+		m.CreateTimeMs = firstSeen(m.FirstSeenMs, now)
 		if exists {
-			m.CreateTimeMs = old.CreateTimeMs
+			m.CreateTimeMs = oldCreated
 		}
 	}
-	if exists && sameMessage(old, m) {
+	bJSON := blocksJSON(m.Blocks)
+	if exists && oldRole == m.Role && oldCreated == m.CreateTimeMs && oldPos == m.Position && oldBlocksJSON == bJSON {
 		return false, nil
+	}
+	// A truncated re-read never replaces a fuller copy's blocks, though its other fields (position, role, time)
+	// still apply; decoding the stored blocks only then keeps the hot path allocation-free.
+	if exists && anyTruncated(m.Blocks) {
+		var old []protocol.Block
+		if json.Unmarshal([]byte(oldBlocksJSON), &old) == nil && keepStored(old, m.Blocks) {
+			if oldRole == m.Role && oldCreated == m.CreateTimeMs && oldPos == m.Position {
+				return false, nil
+			}
+			_, err = q.ExecContext(ctx, `UPDATE agent_messages SET position = ?, role = ?, create_time_ms = ?
+				WHERE session_key = ? AND external_id = ?`, m.Position, m.Role, m.CreateTimeMs, key, m.ExternalID)
+			return err == nil, err
+		}
 	}
 	text := BlocksText(m.Blocks)
 	_, err = q.ExecContext(ctx, `INSERT INTO agent_messages (session_key, external_id, position, role, blocks_json,
@@ -486,7 +653,7 @@ func putMessage(ctx context.Context, q querier, key string, m Message, now int64
 		ON CONFLICT (session_key, external_id) DO UPDATE SET position = excluded.position, role = excluded.role,
 		blocks_json = excluded.blocks_json, create_time_ms = excluded.create_time_ms,
 		search_text = excluded.search_text, cjk_tokens = excluded.cjk_tokens`,
-		key, m.ExternalID, m.Position, m.Role, blocksJSON(m.Blocks), m.CreateTimeMs, text, CJKTokens(text))
+		key, m.ExternalID, m.Position, m.Role, bJSON, m.CreateTimeMs, text, CJKTokens(text))
 	return err == nil, err
 }
 
@@ -546,7 +713,7 @@ func refreshSession(ctx context.Context, tx *sql.Tx, key string, now int64) erro
 const listedAccount = `JOIN agent_accounts a ON a.account_id = s.account_id AND a.status IN ('active', 'paused', 'error')`
 
 func (s *SQLite) Session(ctx context.Context, key string) (Session, bool, error) {
-	x, err := scanSession(s.db.QueryRowContext(ctx, `SELECT `+sessionColumns+` FROM agent_sessions s `+listedAccount+`
+	x, err := scanSession(s.db.QueryRowContext(ctx, `SELECT `+s.selectSession+` FROM agent_sessions s `+listedAccount+`
 		WHERE s.session_key = ?`, key))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, false, nil
@@ -575,7 +742,7 @@ func (s *SQLite) Sessions(ctx context.Context, limit int) ([]Session, error) {
 	if limit <= 0 {
 		limit = -1
 	}
-	return s.sessions(ctx, `SELECT `+sessionColumns+` FROM agent_sessions s `+listedAccount+`
+	return s.sessions(ctx, `SELECT `+s.selectSession+` FROM agent_sessions s `+listedAccount+`
 		WHERE s.is_hidden = 0
 		ORDER BY (s.on_top_rank_time_ms <> 0) DESC, s.on_top_rank_time_ms DESC,
 		  (CASE WHEN s.on_top_rank_time_ms = 0 THEN s.rank_time_ms ELSE 0 END) DESC, s.session_key DESC
@@ -583,7 +750,7 @@ func (s *SQLite) Sessions(ctx context.Context, limit int) ([]Session, error) {
 }
 
 func (s *SQLite) AccountSessions(ctx context.Context, id string) ([]Session, error) {
-	return s.sessions(ctx, `SELECT `+sessionColumns+` FROM agent_sessions s WHERE s.account_id = ?
+	return s.sessions(ctx, `SELECT `+s.selectSession+` FROM agent_sessions s WHERE s.account_id = ?
 		ORDER BY s.rank_time_ms DESC, s.session_key DESC`, id)
 }
 
@@ -657,6 +824,47 @@ func (s *SQLite) MarkRead(ctx context.Context, key string, now int64) error {
 	return nil
 }
 
+func (s *SQLite) MarkReadThrough(ctx context.Context, key string, through, now int64) (bool, error) {
+	changed := false
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		changed = false
+		x, ok, err := sessionByKey(ctx, tx, key)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNotFound
+		}
+		if through <= x.ReadTimeMs {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE agent_sessions SET read_time_ms = ?, updated_at = ? WHERE session_key = ?`,
+			through, now, key); err != nil {
+			return err
+		}
+		if err := refreshSession(ctx, tx, key, now); err != nil {
+			return err
+		}
+		y, _, err := sessionByKey(ctx, tx, key)
+		changed = err == nil && y.UnreadCount < x.UnreadCount
+		return err
+	})
+	return changed, err
+}
+
+func (s *SQLite) SetPlatformUnread(ctx context.Context, key string, unread int, at int64) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE agent_sessions SET platform_unread = ?1,
+		platform_unread_at = max(platform_unread_at, ?2), updated_at = max(updated_at, ?2) WHERE session_key = ?3`,
+		max(unread, 0), at, key)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *SQLite) Counts(ctx context.Context, id string) (Counts, error) {
 	var c Counts
 	err := s.db.QueryRowContext(ctx, `SELECT
@@ -665,6 +873,20 @@ func (s *SQLite) Counts(ctx context.Context, id string) (Counts, error) {
 		(SELECT coalesce(max(m.create_time_ms), 0) FROM agent_messages m JOIN agent_sessions s ON s.session_key = m.session_key
 		  WHERE s.account_id = ?1)`, id).Scan(&c.Sessions, &c.Messages, &c.LatestMessageMs)
 	return c, err
+}
+
+func (s *SQLite) CountUserMessagesSince(ctx context.Context, id string, since int64) (int, error) {
+	var msgCount, outboxCount int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM agent_messages m
+		JOIN agent_sessions s ON s.session_key = m.session_key
+		WHERE s.account_id = ?1 AND m.role = 'user' AND m.create_time_ms >= ?2`, id, since).Scan(&msgCount); err != nil {
+		return 0, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM agent_outbox
+		WHERE account_id = ?1 AND status = 'sent' AND created_at >= ?2`, id, since).Scan(&outboxCount); err != nil {
+		return 0, err
+	}
+	return max(msgCount, outboxCount), nil
 }
 
 const outboxColumns = `client_id, session_key, account_id, text, status, attempt_count, last_error, created_at, updated_at`
@@ -851,6 +1073,122 @@ func (s *SQLite) PutSetting(ctx context.Context, key, value string) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO club_settings (key, value) VALUES (?, ?)
 		ON CONFLICT (key) DO UPDATE SET value = excluded.value`, key, value)
 	return err
+}
+
+const followLeaseColumns = `lease_id, account_id, session_key, created_at, expires_at, max_turns, used_turns,
+  allow_background, revoked_at, revoke_reason, note, updated_at`
+
+func isNoFollowLeasesTable(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "no such table: agent_follow_leases")
+}
+
+func scanFollowLease(r scanner) (FollowLease, error) {
+	var l FollowLease
+	var allowBg int
+	err := r.Scan(&l.LeaseID, &l.AccountID, &l.SessionKey, &l.CreatedAt, &l.ExpiresAt, &l.MaxTurns, &l.UsedTurns,
+		&allowBg, &l.RevokedAt, &l.RevokeReason, &l.Note, &l.UpdatedAt)
+	l.AllowBackground = allowBg != 0
+	return l, err
+}
+
+func (s *SQLite) followLeaseRows(ctx context.Context, q string, args ...any) ([]FollowLease, error) {
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		if isNoFollowLeasesTable(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FollowLease
+	for rows.Next() {
+		l, err := scanFollowLease(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLite) oneFollowLease(ctx context.Context, q string, args ...any) (FollowLease, bool, error) {
+	rows, err := s.followLeaseRows(ctx, q, args...)
+	if err != nil || len(rows) == 0 {
+		return FollowLease{}, false, err
+	}
+	return rows[0], true, nil
+}
+
+func (s *SQLite) PutFollowLease(ctx context.Context, l FollowLease) error {
+	if l.UpdatedAt == 0 {
+		l.UpdatedAt = l.CreatedAt
+	}
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE agent_follow_leases SET revoked_at = ?1, revoke_reason = 'replaced', updated_at = ?1
+			WHERE session_key = ?2 AND lease_id <> ?3 AND revoked_at = 0`, l.CreatedAt, l.SessionKey, l.LeaseID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO agent_follow_leases (`+followLeaseColumns+`)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, l.LeaseID, l.AccountID, l.SessionKey, l.CreatedAt, l.ExpiresAt,
+			l.MaxTurns, l.UsedTurns, boolInt(l.AllowBackground), l.RevokedAt, l.RevokeReason, l.Note, l.UpdatedAt)
+		return err
+	})
+}
+
+func (s *SQLite) FollowLease(ctx context.Context, leaseID string) (FollowLease, bool, error) {
+	return s.oneFollowLease(ctx, `SELECT `+followLeaseColumns+` FROM agent_follow_leases WHERE lease_id = ?`, leaseID)
+}
+
+func (s *SQLite) ActiveFollowLease(ctx context.Context, sessionKey string, now int64) (FollowLease, bool, error) {
+	return s.oneFollowLease(ctx, `SELECT `+followLeaseColumns+` FROM agent_follow_leases
+		WHERE session_key = ?1 AND revoked_at = 0 AND expires_at > ?2 AND used_turns < max_turns
+		ORDER BY created_at DESC, lease_id DESC LIMIT 1`, sessionKey, now)
+}
+
+func (s *SQLite) AccountFollowLeases(ctx context.Context, accountID string) ([]FollowLease, error) {
+	return s.followLeaseRows(ctx, `SELECT `+followLeaseColumns+` FROM agent_follow_leases
+		WHERE account_id = ? ORDER BY created_at DESC, lease_id DESC`, accountID)
+}
+
+func (s *SQLite) ConsumeFollowLease(ctx context.Context, sessionKey string, unattended bool, now int64) (FollowLease, bool, error) {
+	return s.oneFollowLease(ctx, `UPDATE agent_follow_leases
+		SET used_turns = used_turns + 1, updated_at = ?1
+		WHERE lease_id = (
+			SELECT lease_id FROM agent_follow_leases
+			WHERE session_key = ?2 AND revoked_at = 0 AND expires_at > ?1 AND used_turns < max_turns
+			  AND (?3 = 0 OR allow_background = 1)
+			ORDER BY created_at DESC, lease_id DESC LIMIT 1
+		)
+		AND revoked_at = 0 AND expires_at > ?1 AND used_turns < max_turns
+		AND (?3 = 0 OR allow_background = 1)
+		RETURNING `+followLeaseColumns, now, sessionKey, boolInt(unattended))
+}
+
+func (s *SQLite) RevokeFollowLease(ctx context.Context, leaseID, reason string, now int64) (FollowLease, bool, error) {
+	if reason == "" {
+		reason = "manual"
+	}
+	return s.oneFollowLease(ctx, `UPDATE agent_follow_leases
+		SET revoked_at = ?1, revoke_reason = ?2, updated_at = ?1
+		WHERE lease_id = ?3 AND revoked_at = 0
+		RETURNING `+followLeaseColumns, now, reason, leaseID)
+}
+
+func (s *SQLite) RevokeAccountFollowLeases(ctx context.Context, accountID, reason string, now int64) (int, error) {
+	if reason == "" {
+		reason = "revoked"
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE agent_follow_leases
+		SET revoked_at = ?1, revoke_reason = ?2, updated_at = ?1
+		WHERE account_id = ?3 AND revoked_at = 0`, now, reason, accountID)
+	if err != nil {
+		if isNoFollowLeasesTable(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
 }
 
 func (s *SQLite) Import(ctx context.Context, rows Import) error {

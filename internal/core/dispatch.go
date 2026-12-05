@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/nwverse/personal-agent-club/internal/protocol"
+	"github.com/nwverse/ensemble/internal/protocol"
 )
 
 // Call answers one protocol call in a space: method is the full name (agentsrc.status, club.info, …), params its
@@ -101,6 +101,8 @@ func (s *Space) callClub(ctx context.Context, method string, params json.RawMess
 			}
 			return s.Account(ctx, p.AccountID)
 		})
+	case protocol.MethodClubAccountsModels:
+		return call(params, func(p protocol.AccountParams) (any, error) { return s.RefreshAccountModels(ctx, p) })
 	case protocol.MethodClubLive:
 		return call(params, func(p protocol.SessionParams) (any, error) { return s.Live(ctx, p) })
 	case protocol.MethodClubSettingsGet:
@@ -119,9 +121,28 @@ func (s *Space) callClub(ctx context.Context, method string, params json.RawMess
 		return call(params, func(p protocol.ImportParams) (any, error) {
 			return s.Import(ctx, p.Path, ImportOptions{OnlyProviders: p.OnlyProviders, DryRun: p.DryRun})
 		})
-	case protocol.MethodClubSessionsStart, protocol.MethodClubSessionsInterrupt:
-		return nil, protocol.Unsupported(method + ": no provider in this build can start or interrupt a session").
-			Because(protocol.ReasonProviderUnavailable)
+	case protocol.MethodClubSessionsStart:
+		return call(params, func(p protocol.StartSessionParams) (any, error) { return s.StartSession(ctx, p) })
+	case protocol.MethodClubSessionsInterrupt:
+		return call(params, func(p protocol.SessionParams) (any, error) { return protocol.Empty{}, s.InterruptSession(ctx, p) })
+	case protocol.MethodClubAssistantSessionsSet:
+		return call(params, func(p protocol.AssistantSessionsParams) (any, error) {
+			return protocol.Empty{}, s.SetAssistantSessionKeys(ctx, p.SessionKeys)
+		})
+	case protocol.MethodClubLeasesList:
+		return call(params, func(p protocol.ListFollowLeasesParams) (any, error) { return s.ListFollowLeases(ctx, p) })
+	case protocol.MethodClubLeasesGrant:
+		return call(params, func(p protocol.GrantFollowLeaseParams) (any, error) { return s.GrantFollowLease(ctx, p) })
+	case protocol.MethodClubLeasesRevoke:
+		return call(params, func(p protocol.RevokeFollowLeaseParams) (any, error) { return s.RevokeFollowLease(ctx, p) })
+	case protocol.MethodClubBrowserMachines:
+		return s.club.BrowserMachines(ctx)
+	case protocol.MethodClubAccountsOpenBrowser:
+		return call(params, func(p protocol.OpenBrowserParams) (any, error) { return s.OpenBrowser(ctx, p) })
+	case protocol.MethodClubActionsRead:
+		return call(params, func(p protocol.SessionParams) (any, error) { return s.ReadAction(ctx, p) })
+	case protocol.MethodClubActionsResolve:
+		return call(params, func(p protocol.ResolveActionParams) (any, error) { return s.ResolveAction(ctx, p) })
 	}
 	return nil, protocol.Unsupported(method + " is not implemented yet")
 }
