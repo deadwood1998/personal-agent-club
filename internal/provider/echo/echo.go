@@ -15,8 +15,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/personal-agent-club/internal/protocol"
-	"github.com/nwverse/personal-agent-club/internal/provider"
+	"github.com/nwverse/ensemble/internal/protocol"
+	"github.com/nwverse/ensemble/internal/provider"
 )
 
 // Name is the provider's name.
@@ -25,7 +25,9 @@ const Name = "echo"
 // Markers in a message's text that steer the demo.
 const (
 	MarkUnconfirmed = "#unconfirmed"
-	MarkFail        = "#fail"
+	// MarkLost: the send is unconfirmed and never shows in the chat (as a message lost on the way).
+	MarkLost = "#lost"
+	MarkFail = "#fail"
 )
 
 // Provider is the echo provider.
@@ -51,11 +53,30 @@ type session struct {
 func New() *Provider { return &Provider{accounts: map[string]*account{}, sends: map[string]int{}} }
 
 var (
-	_ provider.Adapter        = (*Provider)(nil)
-	_ provider.SendConfirmer  = (*Provider)(nil)
-	_ provider.LiveStater     = (*Provider)(nil)
-	_ provider.SessionCreator = (*Provider)(nil)
+	_ provider.Adapter            = (*Provider)(nil)
+	_ provider.SendConfirmer      = (*Provider)(nil)
+	_ provider.LiveStater         = (*Provider)(nil)
+	_ provider.SessionCreator     = (*Provider)(nil)
+	_ provider.Provider           = (*Provider)(nil)
+	_ provider.CapabilityDeclarer = (*Provider)(nil)
+	_ provider.Describer          = (*Provider)(nil)
 )
+
+// Capabilities declares what echo offers: exactly the capability interfaces its type has (its tests check the two
+// agree), written out so that a capability is offered because it was decided, not because a method happened to match
+// an interface.
+func (p *Provider) Capabilities() []provider.Capability {
+	return []provider.Capability{
+		provider.CapConfirmSend,
+		provider.CapLiveState,
+		provider.CapStart,
+	}
+}
+
+// Describe is how echo introduces itself; provider.Describe fills in its name, connection and capabilities.
+func (p *Provider) Describe() provider.Descriptor {
+	return provider.Descriptor{Label: "Echo", Origin: provider.OriginBuiltin}
+}
 
 func (p *Provider) Name() string       { return Name }
 func (p *Provider) Connection() string { return protocol.ConnectionServer }
@@ -112,7 +133,7 @@ func (p *Provider) Verify(_ context.Context, credential string) (provider.Remote
 	if _, err := p.account(credential); err != nil {
 		return provider.RemoteAccount{}, err
 	}
-	return provider.RemoteAccount{ExternalAccountID: externalID(credential), DisplayName: "Echo"}, nil
+	return provider.RemoteAccount{ExternalAccountID: externalID(credential)}, nil
 }
 
 func (p *Provider) ListSessions(_ context.Context, credential string) ([]provider.RemoteSession, error) {
@@ -165,6 +186,9 @@ func (p *Provider) Send(_ context.Context, credential string, ref provider.Sessi
 		return provider.SendResult{}, &provider.Error{Code: "ECHO_REFUSED", HTTPStatus: 400}
 	}
 	p.sends[msg.ClientID]++
+	if strings.Contains(msg.Text, MarkLost) {
+		return provider.SendResult{Status: provider.Unconfirmed, Error: "ECHO_UNCONFIRMED"}, nil
+	}
 	id := p.append(s, protocol.RoleUser, msg.Text)
 	if strings.Contains(msg.Text, MarkUnconfirmed) {
 		return provider.SendResult{Status: provider.Unconfirmed, Error: "ECHO_UNCONFIRMED"}, nil

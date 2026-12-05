@@ -6,14 +6,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/nwverse/personal-agent-club/internal/protocol"
-	"github.com/nwverse/personal-agent-club/internal/provider"
-	"github.com/nwverse/personal-agent-club/internal/store"
+	"github.com/nwverse/ensemble/internal/protocol"
+	"github.com/nwverse/ensemble/internal/provider"
+	"github.com/nwverse/ensemble/internal/store"
 )
 
 // scripted is a provider whose every answer a test can change; it counts calls.
@@ -26,6 +27,7 @@ type scripted struct {
 	sessions []provider.RemoteSession
 	listErr  func(cred string) error
 	messages map[string][]provider.RemoteMessage
+	msgErr   func(extID string) error
 	listed   []string
 	send     func(cred string, msg provider.Outgoing) (provider.SendResult, error)
 	sends    []string
@@ -51,7 +53,7 @@ func (p *scripted) Verify(_ context.Context, cred string) (provider.RemoteAccoun
 			return provider.RemoteAccount{}, err
 		}
 	}
-	return provider.RemoteAccount{ExternalAccountID: p.ext, DisplayName: "Scripted"}, nil
+	return provider.RemoteAccount{ExternalAccountID: p.ext, Alias: "Scripted"}, nil
 }
 func (p *scripted) ListSessions(_ context.Context, cred string) ([]provider.RemoteSession, error) {
 	p.mu.Lock()
@@ -67,6 +69,11 @@ func (p *scripted) ListMessages(_ context.Context, _ string, ref provider.Sessio
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.listed = append(p.listed, ref.ExternalID)
+	if p.msgErr != nil {
+		if err := p.msgErr(ref.ExternalID); err != nil {
+			return provider.RemotePage{}, err
+		}
+	}
 	return provider.RemotePage{Messages: append([]provider.RemoteMessage(nil), p.messages[ref.ExternalID]...)}, nil
 }
 func (p *scripted) Send(_ context.Context, cred string, _ provider.SessionRef, msg provider.Outgoing, _ provider.SendContext) (provider.SendResult, error) {
@@ -600,7 +607,7 @@ func TestWatchReadsTheSessionWhenTheProviderPushes(t *testing.T) {
 		t.Fatalf("read %d times", e.p.listedCount()-before)
 	}
 	page, _ := e.space.Messages(ctx, protocol.MessagesParams{SessionKey: SessionKey("grok_bot", a.AccountID, "bot/")})
-	if len(page.Messages) == 0 || page.Messages[0].ExternalID != "m3" {
+	if n := len(page.Messages); n == 0 || page.Messages[n-1].ExternalID != "m3" { // the answer after the send
 		t.Fatalf("%+v", page.Messages)
 	}
 }
@@ -705,6 +712,7 @@ func TestImportKeepsIDsSkipsBrowserAccountsAndSendsNothing(t *testing.T) {
 		t.Fatalf("%+v", list.Sessions)
 	}
 	page, _ := e.space.Messages(ctx, protocol.MessagesParams{SessionKey: key})
+	page.Messages = slices.DeleteFunc(page.Messages, func(m protocol.Message) bool { return m.Local != nil })
 	if page.Messages[0].ExternalID != "e-user" || page.Messages[0].Position != 10 || page.Messages[1].Position != 12 {
 		t.Fatalf("%+v", page.Messages)
 	}
@@ -860,7 +868,7 @@ func TestQuotaStatesStalenessAndAnnouncements(t *testing.T) {
 		left     float64
 		state    string
 		announce bool
-	}{{21, "ok", true}, {50, "ok", false}, {20, "low", true}, {1, "low", false}, {0, "exhausted", true}, {90, "ok", true}} {
+	}{{21, "ok", true}, {50, "ok", false}, {20, "low", true}, {1, "low", false}, {0, "exhausted", true}} {
 		q := sendWith(tc.left)
 		if q == nil || q.State != tc.state || q.Stale || q.Source != "provider" {
 			t.Fatalf("%v left: %+v", tc.left, q)
@@ -868,6 +876,20 @@ func TestQuotaStatesStalenessAndAnnouncements(t *testing.T) {
 		if got := listEvents(sub); got != tc.announce {
 			t.Fatalf("%v left: announced %v", tc.left, got)
 		}
+	}
+	// While freshly exhausted, a send stops before reaching the provider with an explicit conflict prompt.
+	n++
+	if _, err := e.space.Send(ctx, protocol.SendParams{SessionKey: key, ClientID: uuid(n), Text: "blocked"}); protocol.CodeOf(err) != protocol.CodeConflict ||
+		protocol.ReasonOf(err) != protocol.ReasonQuotaExhausted {
+		t.Fatalf("exhausted send should refuse with QUOTA_EXHAUSTED, got %v", err)
+	}
+	// Once the exhausted reading goes stale (no reset timestamp given), sends may try again and recover to ok.
+	e.advance(15*time.Minute + time.Millisecond)
+	if q := sendWith(90); q == nil || q.State != "ok" || q.Stale || q.Source != "provider" {
+		t.Fatalf("90 left after stale: %+v", q)
+	}
+	if !listEvents(sub) {
+		t.Fatal("recovering to ok was not announced")
 	}
 	// 15 minutes without an answer: stale, announced once by time alone
 	e.advance(15*time.Minute + time.Millisecond)
@@ -1048,4 +1070,238 @@ func (v *verifyingQuota) Verify(ctx context.Context, cred string) (provider.Remo
 	r, err := v.scripted.Verify(ctx, cred)
 	r.Quota = []provider.QuotaReading{{Kind: "tokens", Limit: 100, Remaining: 10}}
 	return r, err
+}
+
+func TestReplaceCredentialPreservesPauseDuringVerification(t *testing.T) {
+	e := newEnv(t, "cue")
+	ctx := context.Background()
+	account := e.pair(t, "fixture-original")
+	entered, release := make(chan struct{}), make(chan struct{})
+	e.p.mu.Lock()
+	e.p.verify = func(string) error {
+		close(entered)
+		<-release
+		return nil
+	}
+	e.p.mu.Unlock()
+
+	type result struct {
+		account protocol.Account
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		updated, err := e.space.ReplaceCredential(ctx, protocol.ReplaceCredentialParams{
+			AccountID: account.AccountID, Credential: "fixture-replacement",
+		})
+		done <- result{updated, err}
+	}()
+
+	select {
+	case <-entered:
+	case early := <-done:
+		t.Fatalf("replacement returned before verification: %v", early.err)
+	}
+	paused := true
+	updated, err := e.space.UpdateAccount(ctx, protocol.UpdateAccountParams{
+		AccountID: account.AccountID, Paused: &paused,
+	})
+	close(release)
+	got := <-done
+	if err != nil || updated.Status != protocol.AccountPaused {
+		t.Fatalf("explicit pause: status = %q, err = %v", updated.Status, err)
+	}
+	if got.err != nil || got.account.Status != protocol.AccountPaused {
+		t.Fatalf("after replacement: status = %q, err = %v", got.account.Status, got.err)
+	}
+	stored, err := e.space.Account(ctx, account.AccountID)
+	if err != nil || stored.Status != protocol.AccountPaused {
+		t.Fatalf("stored account: status = %q, err = %v", stored.Status, err)
+	}
+	cred, found, err := e.space.vault.Get(ctx, account.AccountID)
+	if err != nil || !found || cred != "fixture-replacement" {
+		t.Fatalf("replacement credential was not stored: found = %v, err = %v", found, err)
+	}
+}
+
+type controllableScripted struct {
+	*scripted
+	interrupted []string
+	created     int
+}
+
+func (c *controllableScripted) CreateSession(_ context.Context, _ string, title, text string) (provider.RemoteSession, provider.SendResult, error) {
+	c.created++
+	extID := fmt.Sprintf("side-%d", c.created)
+	if title == "" {
+		title = "Side " + extID
+	}
+	rs := provider.RemoteSession{ExternalID: extID, Title: title, Kind: protocol.KindSide, CanSend: true, LastActivityMs: 1_800_000_000_010}
+	return rs, provider.SendResult{
+		Status: provider.Sent,
+		Messages: []provider.RemoteMessage{
+			{ExternalID: "u1", Role: protocol.RoleUser, Blocks: []protocol.Block{protocol.TextBlock(text)}, CreateTimeMs: 1_800_000_000_010, Position: 1},
+			{ExternalID: "a1", Role: protocol.RoleAssistant, Blocks: []protocol.Block{protocol.TextBlock("ack: " + text)}, CreateTimeMs: 1_800_000_000_011, Position: 2},
+		},
+	}, nil
+}
+
+func (c *controllableScripted) Interrupt(_ context.Context, _ string, session provider.SessionRef) error {
+	c.interrupted = append(c.interrupted, session.ExternalID)
+	return nil
+}
+
+func (c *controllableScripted) TurnState(context.Context, string, provider.SessionRef) (provider.TurnState, error) {
+	return provider.TurnState{Running: false, Composing: false, WaitingForUser: true, LastTurnError: "none"}, nil
+}
+
+func TestAssistantBackendAndSessionStartInterrupt(t *testing.T) {
+	e := newEnv(t, "cue")
+	ctx := context.Background()
+	cs := &controllableScripted{scripted: e.p}
+	e.club.Registry().Register(cs)
+
+	a := e.pair(t, "fixture-credential-1")
+	if a.AssistantBackend {
+		t.Fatal("assistantBackend should default to false")
+	}
+	on := true
+	updated, err := e.space.UpdateAccount(ctx, protocol.UpdateAccountParams{AccountID: a.AccountID, AssistantBackend: &on})
+	if err != nil || !updated.AssistantBackend {
+		t.Fatalf("enable assistantBackend: %+v err=%v", updated, err)
+	}
+	if _, err := e.club.Call(ctx, DefaultSpace, protocol.MethodClubAssistantSessionsSet, json.RawMessage(`{"session_keys":["agent:cue:`+a.AccountID+`:side-1"]}`)); err != nil {
+		t.Fatalf("set assistant sessions: %v", err)
+	}
+	keys, err := e.space.AssistantSessionKeys(ctx)
+	if err != nil || !keys["agent:cue:"+a.AccountID+":side-1"] || len(keys) != 1 {
+		t.Fatalf("AssistantSessionKeys: %+v err=%v", keys, err)
+	}
+
+	raw, err := e.club.Call(ctx, DefaultSpace, protocol.MethodClubSessionsStart, json.RawMessage(`{"account_id":"`+a.AccountID+`","title":"Main Task","text":"hello"}`))
+	if err != nil {
+		t.Fatalf("club.sessions.start: %v", err)
+	}
+	started := raw.(protocol.Session)
+	if started.Title != "Main Task" || !started.CanSend {
+		t.Fatalf("started session: %+v", started)
+	}
+	live, err := e.space.Live(ctx, protocol.SessionParams{SessionKey: started.SessionKey})
+	if err != nil || !live.Supported || !live.WaitingForUser || live.LastTurnError != "none" {
+		t.Fatalf("TurnStater Live: %+v err=%v", live, err)
+	}
+	if _, err := e.club.Call(ctx, DefaultSpace, protocol.MethodClubSessionsInterrupt, json.RawMessage(`{"session_key":"`+started.SessionKey+`"}`)); err != nil {
+		t.Fatalf("club.sessions.interrupt: %v", err)
+	}
+	if len(cs.interrupted) != 1 || cs.interrupted[0] != "side-1" {
+		t.Fatalf("interrupted = %v", cs.interrupted)
+	}
+
+	// Unsupported provider still answers unsupported / PROVIDER_UNAVAILABLE.
+	ePlain := newEnv(t, "grok_bot")
+	ePlain.p.sessions = []provider.RemoteSession{{ExternalID: "bot/", CanSend: true}}
+	aPlain := ePlain.pair(t, "fixture-credential-2")
+	_, err = ePlain.club.Call(ctx, DefaultSpace, protocol.MethodClubSessionsStart, json.RawMessage(`{"account_id":"`+aPlain.AccountID+`","text":"hi"}`))
+	if protocol.CodeOf(err) != protocol.CodeUnsupported || reason(err) != protocol.ReasonProviderUnavailable {
+		t.Fatalf("unsupported start: %v", err)
+	}
+	_, err = ePlain.club.Call(ctx, DefaultSpace, protocol.MethodClubSessionsInterrupt, json.RawMessage(`{"session_key":"`+SessionKey("grok_bot", aPlain.AccountID, "bot/")+`"}`))
+	if protocol.CodeOf(err) != protocol.CodeUnsupported || reason(err) != protocol.ReasonProviderUnavailable {
+		t.Fatalf("unsupported interrupt: %v", err)
+	}
+}
+
+func TestSyncSkipsDeletedRemoteSessionsAndIsolatesSingleSessionFailure(t *testing.T) {
+	e := newEnv(t, "grok_bot")
+	ctx := context.Background()
+	e.p.sessions = []provider.RemoteSession{
+		{ExternalID: "s1", Title: "one", CanSend: true, LastActivityMs: e.nowMs()},
+		{ExternalID: "s2", Title: "two", CanSend: true, LastActivityMs: e.nowMs()},
+	}
+	e.p.messages["s1"] = []provider.RemoteMessage{{ExternalID: "m1", Role: "assistant", Blocks: []protocol.Block{protocol.TextBlock("hi1")}, CreateTimeMs: e.nowMs()}}
+	e.p.messages["s2"] = []provider.RemoteMessage{{ExternalID: "m2", Role: "assistant", Blocks: []protocol.Block{protocol.TextBlock("hi2")}, CreateTimeMs: e.nowMs()}}
+	a := e.pair(t, "fixture-credential-1")
+	firstSynced, _ := e.space.Account(ctx, a.AccountID)
+
+	// 1. Deleted remote session s2 stays in local store, is not polled, and sync succeeds cleanly.
+	e.p.listed = nil
+	e.p.sessions = []provider.RemoteSession{{ExternalID: "s1", Title: "one", CanSend: true, LastActivityMs: e.nowMs() + 1000}}
+	e.advance(time.Minute)
+	if err := e.space.SyncAccount(ctx, a.AccountID); err != nil {
+		t.Fatalf("sync with deleted remote session: %v", err)
+	}
+	if len(e.p.listed) != 1 || e.p.listed[0] != "s1" {
+		t.Fatalf("expected only live s1 polled, got %v", e.p.listed)
+	}
+	if localSessions, err := e.space.store.AccountSessions(ctx, a.AccountID); err != nil || len(localSessions) != 2 {
+		t.Fatalf("expected both s1 and local historical s2 preserved, got len=%d err=%v", len(localSessions), err)
+	}
+	got, _ := e.space.Account(ctx, a.AccountID)
+	if got.LastError != "" || got.LastSyncedAt <= firstSynced.LastSyncedAt {
+		t.Fatalf("expected clean sync after skipping deleted remote session, got %+v (prev=%d)", got, firstSynced.LastSyncedAt)
+	}
+	prevSynced := got.LastSyncedAt
+
+	// 2. Single live session s1 failing with REQUEST_FAILED (404) must not stop s2 or prevent LastSyncedAt from advancing.
+	e.p.sessions = []provider.RemoteSession{
+		{ExternalID: "s1", Title: "one", CanSend: true, LastActivityMs: e.nowMs() + 2000},
+		{ExternalID: "s2", Title: "two", CanSend: true, LastActivityMs: e.nowMs() + 2000},
+	}
+	e.p.messages["s2"] = append(e.p.messages["s2"], provider.RemoteMessage{ExternalID: "m2b", Role: "assistant", Blocks: []protocol.Block{protocol.TextBlock("hi2b")}, CreateTimeMs: e.nowMs() + 2000})
+	e.p.msgErr = func(extID string) error {
+		if extID == "s1" {
+			return &provider.Error{Code: provider.CodeRequestFailed, HTTPStatus: 404}
+		}
+		return nil
+	}
+	e.advance(time.Minute)
+	if err := e.space.SyncAccount(ctx, a.AccountID); err != nil {
+		t.Fatalf("sync with single-session failure: %v", err)
+	}
+	got, _ = e.space.Account(ctx, a.AccountID)
+	if got.LastError != "" || got.LastSyncedAt <= prevSynced {
+		t.Fatalf("expected s2 success to clear error and advance LastSyncedAt, got %+v (prev=%d)", got, prevSynced)
+	}
+	page, err := e.space.Messages(ctx, protocol.MessagesParams{SessionKey: SessionKey("grok_bot", a.AccountID, "s2")})
+	if err != nil || len(page.Messages) != 2 {
+		t.Fatalf("expected s2 to have 2 synced messages, got %d err=%v", len(page.Messages), err)
+	}
+
+	// 3. When all due sessions fail with REQUEST_FAILED, account LastError must record REQUEST_FAILED.
+	e.p.msgErr = func(string) error {
+		return &provider.Error{Code: provider.CodeRequestFailed, HTTPStatus: 404}
+	}
+	e.advance(time.Minute)
+	_ = e.space.SyncAccount(ctx, a.AccountID)
+	got, _ = e.space.Account(ctx, a.AccountID)
+	if got.LastError != provider.CodeRequestFailed {
+		t.Fatalf("expected REQUEST_FAILED when all due sessions fail, got %+v", got)
+	}
+
+	// 4. Non-isolated errors (RATE_LIMITED, AUTH_FAILED) must not be swallowed even when only s1 fails.
+	e.p.msgErr = func(extID string) error {
+		if extID == "s1" {
+			return &provider.Error{Code: provider.CodeRateLimited, HTTPStatus: 429, Retryable: true}
+		}
+		return nil
+	}
+	e.advance(time.Minute)
+	_ = e.space.SyncAccount(ctx, a.AccountID)
+	got, _ = e.space.Account(ctx, a.AccountID)
+	if got.LastError != provider.CodeRateLimited {
+		t.Fatalf("expected RATE_LIMITED to propagate immediately, got %+v", got)
+	}
+
+	e.p.msgErr = func(extID string) error {
+		if extID == "s1" {
+			return &provider.Error{Code: provider.CodeAuthFailed, HTTPStatus: 401}
+		}
+		return nil
+	}
+	e.advance(time.Minute)
+	_ = e.space.SyncAccount(ctx, a.AccountID)
+	got, _ = e.space.Account(ctx, a.AccountID)
+	if got.LastError != provider.CodeAuthFailed || got.Status != protocol.AccountError {
+		t.Fatalf("expected AUTH_FAILED + AccountError to propagate immediately, got %+v", got)
+	}
 }

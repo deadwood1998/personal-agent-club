@@ -1,0 +1,334 @@
+package browser
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// A space's tab is not reloaded for every read, and it is closed now and then (#46) — or once it sits idle or exceeds
+// the computer's warm resident tab budget so idle SPA renderers do not stay pinned in RAM across accounts.
+
+// TabRecycle configures when a space's tab is closed and reopened:
+//   - Runs: after Runs reads in the tab;
+//   - Age: once the tab has been open for Age;
+//   - Idle: once the tab has sat unused for Idle (reclaimed either proactively by IdleTabCloser or on the next read);
+//   - MaxResident: maximum warm open tabs kept concurrently on the same (machine, backend) across sync waves.
+//
+// Zero turns each individual limit off.
+type TabRecycle struct {
+	Runs        int
+	Age         time.Duration
+	Idle        time.Duration
+	MaxResident int
+}
+
+// DefaultTabRecycle bounds long-lived renderer heap growth (60 reads or 15 minutes), reclaims idle SPA tabs after 90s
+// of inactivity, and keeps at most 2 warm tabs per browser host across multi-account sync waves.
+var DefaultTabRecycle = TabRecycle{
+	Runs:        60,
+	Age:         15 * time.Minute,
+	Idle:        90 * time.Second,
+	MaxResident: 2,
+}
+
+func tabRecycleFromEnv() TabRecycle {
+	p := DefaultTabRecycle
+	if raw := strings.TrimSpace(os.Getenv("PERSONAL_AGENT_CLUB_TAB_IDLE")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d >= 0 {
+			p.Idle = d
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("PERSONAL_AGENT_CLUB_TAB_MAX_RESIDENT")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			p.MaxResident = n
+		}
+	}
+	return p
+}
+
+// closeIdleTabScript closes the task space's tabs without navigating or touching profile cookies / localStorage.
+const closeIdleTabScript = `
+if (typeof task !== "undefined" && task && typeof task.finish === "function") {
+  try { await task.finish({ keep: [] }); } catch (e) {}
+}
+return { tabClosed: true };
+`
+
+func openJS(gotoURL, stay string) string {
+	u, _ := json.Marshal(gotoURL)
+	if stay == "" {
+		return fmt.Sprintf(`
+await page.goto(%s);
+await page.waitForLoadState("domcontentloaded").catch(() => {});
+`, u)
+	}
+	s, _ := json.Marshal(stay)
+	return fmt.Sprintf(`
+const __stay = new RegExp(%s);
+const __look = () => page.evaluate(() => ({ href: String(location.href), state: String(document.readyState) })).catch(() => null);
+let __here = false;
+if (!(typeof __pacReload !== "undefined" && __pacReload)) {
+  let at = await __look();
+  if (!at || at.state === "loading") {
+    await page.waitForLoadState("domcontentloaded").catch(() => {});
+    at = await __look();
+  }
+  __here = at ? at.state !== "loading" && __stay.test(at.href) :
+    __stay.test(String(await Promise.resolve().then(() => page.url()).catch(() => "")));
+}
+if (!__here) {
+  await page.goto(%s);
+  await page.waitForLoadState("domcontentloaded").catch(() => {});
+}
+`, s, u)
+}
+
+// reloadScript makes script load its page whatever it finds there (openJS).
+func reloadScript(script string) string {
+	return "const __pacReload = true;\n" + script
+}
+
+// recycleScript runs script and then, when it answered without an error or busy turn, closes the task space's tabs.
+func recycleScript(script string) string {
+	return `
+const __v = await (async () => {
+` + script + `
+})();
+if (__v && typeof __v === "object" && !__v.error && !__v.busy && typeof task !== "undefined" && task && typeof task.finish === "function") {
+  try { await task.finish({ keep: [] }); __v.tabRecycled = true; } catch (e) {}
+}
+return __v;
+`
+}
+
+type tabs struct {
+	mu     sync.Mutex
+	policy TabRecycle
+	now    func() time.Time
+	use    map[string]*tabUse
+}
+
+type tabUse struct {
+	runs     int           // reads since the tab was opened
+	since    time.Time     // when the first of them ran
+	lastUsed time.Time     // when the last run finished in the tab
+	open     bool          // whether the tab is currently open in the task space
+	reload   bool          // the next read loads its page again (the last answer in the tab failed)
+	busy     bool          // the page is still writing an answer (e.g. Gemini) — never close under it
+	userOpen bool          // OpenForUser brought the tab up for Live Screen — keep until next healthy read
+	cred     Credential    // bound computer + account metadata for proactive idle close
+	baseSlot string        // base task space slot name
+	inflight int           // runs in the tab now
+	closing  chan struct{} // closed when the run that closes the tab ends; nil when none does
+	sending  chan struct{} // closed when the send running in the tab ends; nil when none runs
+}
+
+func newTabs(policy TabRecycle) *tabs {
+	return &tabs{policy: policy, now: time.Now, use: map[string]*tabUse{}}
+}
+
+func (t *tabs) setPolicy(p TabRecycle) {
+	t.mu.Lock()
+	t.policy = p
+	t.mu.Unlock()
+}
+
+func (t *tabs) bind(key string, cred Credential, baseSlot string) {
+	t.mu.Lock()
+	u := t.use[key]
+	if u == nil {
+		u = &tabUse{since: t.now()}
+		t.use[key] = u
+	}
+	u.cred = cred
+	u.baseSlot = baseSlot
+	t.mu.Unlock()
+}
+
+func (t *tabs) forget(key string) {
+	t.mu.Lock()
+	if u := t.use[key]; u != nil && u.inflight == 0 && u.closing == nil && u.sending == nil {
+		delete(t.use, key)
+	}
+	t.mu.Unlock()
+}
+
+type tabLease struct {
+	key     string
+	read    bool
+	reload  bool
+	recycle bool
+}
+
+func (t *tabs) begin(ctx context.Context, key string, read bool) (tabLease, error) {
+	for {
+		t.mu.Lock()
+		now := t.now()
+		u := t.use[key]
+		if u == nil {
+			u = &tabUse{since: now}
+			t.use[key] = u
+		} else if !u.open && u.runs == 0 {
+			u.since = now
+		}
+		ch := u.closing
+		if ch == nil && !read {
+			ch = u.sending
+		}
+		if ch != nil {
+			t.mu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return tabLease{}, ctx.Err()
+			}
+		}
+		u.inflight++
+		l := tabLease{key: key, read: read}
+		if !read {
+			u.sending = make(chan struct{})
+		}
+		if read {
+			u.runs++
+			l.reload = u.reload && u.inflight == 1
+			if u.inflight == 1 && t.dueLocked(u, now) {
+				l.recycle = true
+				u.closing = make(chan struct{})
+			}
+		}
+		t.mu.Unlock()
+		return l, nil
+	}
+}
+
+func (t *tabs) dueLocked(u *tabUse, now time.Time) bool {
+	if t.policy.Runs > 0 && u.runs >= t.policy.Runs {
+		return true
+	}
+	if t.policy.Age > 0 && now.Sub(u.since) >= t.policy.Age {
+		return true
+	}
+	if t.policy.Idle > 0 && u.open && !u.lastUsed.IsZero() && now.Sub(u.lastUsed) >= t.policy.Idle {
+		return true
+	}
+	return false
+}
+
+func (t *tabs) end(l tabLease, failed, recycled bool) {
+	t.endWithState(l, failed, recycled, false, false)
+}
+
+func (t *tabs) endWithState(l tabLease, failed, recycled, busy, userOpened bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	u := t.use[l.key]
+	if u == nil {
+		return
+	}
+	now := t.now()
+	u.inflight--
+	u.lastUsed = now
+	if !l.read && u.sending != nil {
+		close(u.sending)
+		u.sending = nil
+	}
+	if l.recycle && u.closing != nil {
+		close(u.closing)
+		u.closing = nil
+	}
+	if recycled {
+		u.runs, u.since, u.reload, u.open, u.busy, u.userOpen = 0, now, false, false, false, false
+		return
+	}
+	u.open = true
+	u.busy = busy
+	if userOpened && !failed {
+		u.userOpen = true
+	} else if l.read && !failed && !busy {
+		u.userOpen = false
+	}
+	u.reload = failed
+}
+
+type idleSlotSnapshot struct {
+	key        string
+	cred       Credential
+	baseSlot   string
+	lastUsed   time.Time
+	idleExpiry time.Time
+	maxKeep    int
+}
+
+func (t *tabs) idleSnapshots(now time.Time) []idleSlotSnapshot {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out []idleSlotSnapshot
+	for k, u := range t.use {
+		if !u.open && u.inflight == 0 && u.closing == nil && u.sending == nil && !u.reload &&
+			!u.lastUsed.IsZero() && now.Sub(u.lastUsed) > 30*time.Minute {
+			delete(t.use, k)
+			continue
+		}
+		if !u.open || u.inflight > 0 || u.closing != nil || u.sending != nil || u.reload || u.busy || u.userOpen {
+			continue
+		}
+		if u.cred.MachineID == "" || u.baseSlot == "" {
+			continue
+		}
+		snap := idleSlotSnapshot{
+			key:      k,
+			cred:     u.cred,
+			baseSlot: u.baseSlot,
+			lastUsed: u.lastUsed,
+			maxKeep:  t.policy.MaxResident,
+		}
+		if t.policy.Idle > 0 && !u.lastUsed.IsZero() {
+			snap.idleExpiry = u.lastUsed.Add(t.policy.Idle)
+		}
+		out = append(out, snap)
+	}
+	return out
+}
+
+func (t *tabs) beginIdleClose(key string) (Credential, string, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	u := t.use[key]
+	if u == nil || !u.open || u.inflight > 0 || u.closing != nil || u.sending != nil || u.reload || u.busy || u.userOpen {
+		return Credential{}, "", false
+	}
+	if u.cred.MachineID == "" || u.baseSlot == "" {
+		return Credential{}, "", false
+	}
+	u.inflight = 1
+	u.closing = make(chan struct{})
+	return u.cred, u.baseSlot, true
+}
+
+func (t *tabs) endIdleClose(key string, closed bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	u := t.use[key]
+	if u == nil {
+		return
+	}
+	u.inflight--
+	if u.closing != nil {
+		close(u.closing)
+		u.closing = nil
+	}
+	if closed {
+		now := t.now()
+		u.open = false
+		u.runs = 0
+		u.since = now
+		u.lastUsed = now
+	}
+}
