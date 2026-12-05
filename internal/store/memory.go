@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/nwverse/personal-agent-club/internal/protocol"
+	"github.com/nwverse/ensemble/internal/protocol"
 )
 
 // Memory is a Store in memory.
@@ -18,13 +18,15 @@ type Memory struct {
 	sessions map[string]Session
 	messages map[string]map[string]Message // by session key, then external id
 	outbox   map[string]Outbox
+	leases   map[string]FollowLease
 	settings map[string]string
 }
 
 // NewMemory is an empty in-memory store.
 func NewMemory() *Memory {
 	return &Memory{accounts: map[string]Account{}, sessions: map[string]Session{},
-		messages: map[string]map[string]Message{}, outbox: map[string]Outbox{}, settings: map[string]string{}}
+		messages: map[string]map[string]Message{}, outbox: map[string]Outbox{}, leases: map[string]FollowLease{},
+		settings: map[string]string{}}
 }
 
 var _ Store = (*Memory)(nil)
@@ -61,9 +63,24 @@ func (m *Memory) InsertAccount(_ context.Context, a Account) error {
 	return nil
 }
 
+// UpdateAccountIf applies p only while the row still has m's display name and name source.
+func (m *Memory) UpdateAccountIf(_ context.Context, id string, match AccountMatch, p AccountPatch, now int64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a, ok := m.accounts[id]
+	if !ok || a.DisplayName != match.DisplayName || a.NameSource != match.NameSource {
+		return false, nil
+	}
+	return true, m.updateLocked(id, p, now)
+}
+
 func (m *Memory) UpdateAccount(_ context.Context, id string, p AccountPatch, now int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.updateLocked(id, p, now)
+}
+
+func (m *Memory) updateLocked(id string, p AccountPatch, now int64) error {
 	a, ok := m.accounts[id]
 	if !ok {
 		return ErrNotFound
@@ -73,6 +90,9 @@ func (m *Memory) UpdateAccount(_ context.Context, id string, p AccountPatch, now
 	}
 	if p.DisplayName != nil {
 		a.DisplayName = *p.DisplayName
+	}
+	if p.NameSource != nil {
+		a.NameSource = *p.NameSource
 	}
 	if p.LastSyncedAt != nil {
 		a.LastSyncedAt = *p.LastSyncedAt
@@ -104,6 +124,12 @@ func (m *Memory) RemoveAccount(_ context.Context, id string, deleteData bool, no
 	if !deleteData {
 		a.Status, a.UpdatedAt = AccountRemoved, now
 		m.accounts[id] = a
+		for lid, l := range m.leases {
+			if l.AccountID == id && l.RevokedAt == 0 {
+				l.RevokedAt, l.RevokeReason, l.UpdatedAt = now, "account_removed", now
+				m.leases[lid] = l
+			}
+		}
 		return nil
 	}
 	delete(m.accounts, id)
@@ -116,6 +142,11 @@ func (m *Memory) RemoveAccount(_ context.Context, id string, deleteData bool, no
 	for cid, o := range m.outbox {
 		if o.AccountID == id {
 			delete(m.outbox, cid)
+		}
+	}
+	for lid, l := range m.leases {
+		if l.AccountID == id {
+			delete(m.leases, lid)
 		}
 	}
 	return nil
@@ -131,6 +162,7 @@ func (m *Memory) UpsertSessions(_ context.Context, sessions []Session, now int64
 			s.ReadTimeMs = max(now, s.RankTimeMs)
 			s.UpdatedAt = now
 			s.Ref = cloneRef(s.Ref)
+			newPlatformUnread(&s, now)
 			m.sessions[s.SessionKey] = s
 			changed++
 			continue
@@ -139,6 +171,7 @@ func (m *Memory) UpsertSessions(_ context.Context, sessions []Session, now int64
 		next.Title, next.Kind, next.ParentSessionKey, next.CanSend = s.Title, s.Kind, s.ParentSessionKey, s.CanSend
 		next.AvatarURL, next.Ref = s.AvatarURL, cloneRef(s.Ref)
 		next.RankTimeMs = max(old.RankTimeMs, s.RankTimeMs)
+		keepPlatformUnread(&next, s, now)
 		if sessionChanged(old, next) {
 			next.UpdatedAt = now
 			m.sessions[s.SessionKey] = next
@@ -158,7 +191,38 @@ func cloneRef(r map[string]string) map[string]string {
 func sessionChanged(old, next Session) bool {
 	return next.Title != old.Title || next.Kind != old.Kind || next.ParentSessionKey != old.ParentSessionKey ||
 		next.CanSend != old.CanSend || next.AvatarURL != old.AvatarURL || !maps.Equal(next.Ref, old.Ref) ||
-		next.RankTimeMs != old.RankTimeMs
+		next.RankTimeMs != old.RankTimeMs || next.PlatformUnread != old.PlatformUnread ||
+		next.PlatformUnreadKnown != old.PlatformUnreadKnown
+}
+
+// newPlatformUnread settles the service's unread state of a session written for the first time: as listed when the
+// list reported it (read now unless the list said when), else unknown.
+func newPlatformUnread(x *Session, now int64) {
+	if !x.PlatformUnreadKnown {
+		x.PlatformUnread, x.PlatformUnreadAt = 0, 0
+		return
+	}
+	x.PlatformUnread = max(x.PlatformUnread, 0)
+	if x.PlatformUnreadAt <= 0 {
+		x.PlatformUnreadAt = now
+	}
+}
+
+// keepPlatformUnread takes the service's unread state of a listed session when its list reported it; otherwise the
+// stored one stays (a list that could not tell this time says nothing about it). PlatformUnreadAt moves only when the
+// state changes, so a list that finds it as it was does not rewrite the row: it says since when the service shows it.
+func keepPlatformUnread(next *Session, in Session, now int64) {
+	if !in.PlatformUnreadKnown {
+		return
+	}
+	unread := max(in.PlatformUnread, 0)
+	if next.PlatformUnreadKnown && next.PlatformUnread == unread {
+		return
+	}
+	next.PlatformUnread, next.PlatformUnreadKnown, next.PlatformUnreadAt = unread, true, now
+	if in.PlatformUnreadAt > 0 {
+		next.PlatformUnreadAt = in.PlatformUnreadAt
+	}
 }
 
 func (m *Memory) UpsertMessages(_ context.Context, key string, messages []Message, now int64) (int, error) {
@@ -184,11 +248,17 @@ func (m *Memory) putMessage(key string, msg Message, now int64) bool {
 	msg.SessionKey = key
 	msg.Blocks = slices.Clone(msg.Blocks)
 	old, ok := byID[msg.ExternalID]
+	hint := msg.FirstSeenMs
+	msg.FirstSeenMs = 0 // not stored: a message read back compares equal to the one written
 	if msg.CreateTimeMs == 0 {
-		msg.CreateTimeMs = now
+		msg.CreateTimeMs = firstSeen(hint, now)
 		if ok {
 			msg.CreateTimeMs = old.CreateTimeMs
 		}
+	}
+	// A truncated re-read keeps the fuller stored blocks, but its other fields (position, role, time) still apply.
+	if ok && keepStored(old.Blocks, msg.Blocks) {
+		msg.Blocks = old.Blocks
 	}
 	if ok && sameMessage(old, msg) {
 		return false
@@ -197,9 +267,27 @@ func (m *Memory) putMessage(key string, msg Message, now int64) bool {
 	return true
 }
 
+func sameBlocks(a, b []protocol.Block) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := a[i], b[i]
+		if len(x.Raw) > 0 || len(y.Raw) > 0 {
+			return blocksJSON(a) == blocksJSON(b)
+		}
+		if x.Type != y.Type || x.Text != y.Text || x.Name != y.Name || x.Status != y.Status ||
+			x.Summary != y.Summary || x.Kind != y.Kind || x.URL != y.URL || string(x.Input) != string(y.Input) ||
+			x.Truncated != y.Truncated || x.FullChars != y.FullChars {
+			return false
+		}
+	}
+	return true
+}
+
 func sameMessage(a, b Message) bool {
 	return a.Role == b.Role && a.CreateTimeMs == b.CreateTimeMs && a.Position == b.Position &&
-		blocksJSON(a.Blocks) == blocksJSON(b.Blocks)
+		sameBlocks(a.Blocks, b.Blocks)
 }
 
 // refresh recomputes a session's rank, preview and unread count. m.mu is held.
@@ -370,6 +458,38 @@ func (m *Memory) MarkRead(_ context.Context, key string, now int64) error {
 	return nil
 }
 
+func (m *Memory) MarkReadThrough(_ context.Context, key string, through, now int64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[key]
+	if !ok {
+		return false, ErrNotFound
+	}
+	if through <= s.ReadTimeMs {
+		return false, nil
+	}
+	s.ReadTimeMs = through
+	m.sessions[key] = s
+	m.refresh(key, now)
+	return m.sessions[key].UnreadCount < s.UnreadCount, nil
+}
+
+func (m *Memory) SetPlatformUnread(_ context.Context, key string, unread int, at int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[key]
+	if !ok {
+		return ErrNotFound
+	}
+	if s.PlatformUnreadKnown && s.PlatformUnread == max(unread, 0) && s.PlatformUnreadAt >= at {
+		return nil
+	}
+	s.PlatformUnread, s.PlatformUnreadKnown, s.PlatformUnreadAt = max(unread, 0), true, max(s.PlatformUnreadAt, at)
+	s.UpdatedAt = max(s.UpdatedAt, at)
+	m.sessions[key] = s
+	return nil
+}
+
 func (m *Memory) Counts(_ context.Context, id string) (Counts, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -385,6 +505,29 @@ func (m *Memory) Counts(_ context.Context, id string) (Counts, error) {
 		}
 	}
 	return c, nil
+}
+
+func (m *Memory) CountUserMessagesSince(_ context.Context, id string, since int64) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	msgCount := 0
+	for key, s := range m.sessions {
+		if s.AccountID != id {
+			continue
+		}
+		for _, msg := range m.messages[key] {
+			if msg.Role == protocol.RoleUser && msg.CreateTimeMs >= since {
+				msgCount++
+			}
+		}
+	}
+	outboxCount := 0
+	for _, o := range m.outbox {
+		if o.AccountID == id && o.Status == protocol.LocalSent && o.CreatedAt >= since {
+			outboxCount++
+		}
+	}
+	return max(msgCount, outboxCount), nil
 }
 
 func (m *Memory) EnqueueOutbox(_ context.Context, o Outbox) (Outbox, bool, error) {
@@ -590,6 +733,118 @@ func (m *Memory) PutSetting(_ context.Context, key, value string) error {
 	defer m.mu.Unlock()
 	m.settings[key] = value
 	return nil
+}
+
+func compareFollowLeasesDesc(a, b FollowLease) int {
+	return cmp.Or(cmp.Compare(b.CreatedAt, a.CreatedAt), strings.Compare(b.LeaseID, a.LeaseID))
+}
+
+func (m *Memory) PutFollowLease(_ context.Context, l FollowLease) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l.UpdatedAt == 0 {
+		l.UpdatedAt = l.CreatedAt
+	}
+	for id, old := range m.leases {
+		if old.SessionKey == l.SessionKey && id != l.LeaseID && old.RevokedAt == 0 {
+			old.RevokedAt, old.RevokeReason, old.UpdatedAt = l.CreatedAt, "replaced", l.CreatedAt
+			m.leases[id] = old
+		}
+	}
+	m.leases[l.LeaseID] = l
+	return nil
+}
+
+func (m *Memory) FollowLease(_ context.Context, leaseID string) (FollowLease, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l, ok := m.leases[leaseID]
+	return l, ok, nil
+}
+
+func (m *Memory) ActiveFollowLease(_ context.Context, sessionKey string, now int64) (FollowLease, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var best FollowLease
+	found := false
+	for _, l := range m.leases {
+		if l.SessionKey != sessionKey || !l.IsActive(now) {
+			continue
+		}
+		if !found || compareFollowLeasesDesc(l, best) < 0 {
+			best = l
+			found = true
+		}
+	}
+	return best, found, nil
+}
+
+func (m *Memory) AccountFollowLeases(_ context.Context, accountID string) ([]FollowLease, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []FollowLease
+	for _, l := range m.leases {
+		if l.AccountID == accountID {
+			out = append(out, l)
+		}
+	}
+	slices.SortFunc(out, compareFollowLeasesDesc)
+	return out, nil
+}
+
+func (m *Memory) ConsumeFollowLease(_ context.Context, sessionKey string, unattended bool, now int64) (FollowLease, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var best FollowLease
+	found := false
+	for _, l := range m.leases {
+		if l.SessionKey != sessionKey || !l.IsActive(now) || (unattended && !l.AllowBackground) {
+			continue
+		}
+		if !found || compareFollowLeasesDesc(l, best) < 0 {
+			best = l
+			found = true
+		}
+	}
+	if !found {
+		return FollowLease{}, false, nil
+	}
+	best.UsedTurns++
+	best.UpdatedAt = now
+	m.leases[best.LeaseID] = best
+	return best, true, nil
+}
+
+func (m *Memory) RevokeFollowLease(_ context.Context, leaseID, reason string, now int64) (FollowLease, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l, ok := m.leases[leaseID]
+	if !ok || l.RevokedAt != 0 {
+		return FollowLease{}, false, nil
+	}
+	if reason == "" {
+		reason = "manual"
+	}
+	l.RevokedAt, l.RevokeReason, l.UpdatedAt = now, reason, now
+	m.leases[leaseID] = l
+	return l, true, nil
+}
+
+func (m *Memory) RevokeAccountFollowLeases(_ context.Context, accountID, reason string, now int64) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if reason == "" {
+		reason = "revoked"
+	}
+	n := 0
+	for id, l := range m.leases {
+		if l.AccountID == accountID && l.RevokedAt == 0 {
+			l.RevokedAt, l.RevokeReason, l.UpdatedAt = now, reason, now
+			m.leases[id] = l
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (m *Memory) Import(_ context.Context, rows Import) error {

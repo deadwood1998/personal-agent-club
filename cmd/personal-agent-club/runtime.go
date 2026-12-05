@@ -10,9 +10,9 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/nwverse/personal-agent-club/internal/core"
-	"github.com/nwverse/personal-agent-club/internal/datadir"
-	"github.com/nwverse/personal-agent-club/internal/runtime"
+	"github.com/nwverse/ensemble/internal/core"
+	"github.com/nwverse/ensemble/internal/datadir"
+	"github.com/nwverse/ensemble/internal/runtime"
 )
 
 func runRuntime(args []string, d deps) int {
@@ -59,6 +59,9 @@ func runRuntime(args []string, d deps) int {
 			fmt.Fprintln(d.stderr, "runtime:", err)
 			return 1
 		}
+		// Plugins started by the registry stop on every way out, also before a club takes the registry over (its
+		// Close closes it again, which does nothing more).
+		defer reg.Close()
 		dir, err := datadir.Open(*data, *keyFile)
 		if errors.Is(err, datadir.ErrInUse) {
 			fmt.Fprintln(d.stderr, inUse("runtime", *data))

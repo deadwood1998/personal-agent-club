@@ -19,12 +19,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/personal-agent-club/internal/core"
-	"github.com/nwverse/personal-agent-club/internal/protocol"
-	"github.com/nwverse/personal-agent-club/internal/provider"
-	"github.com/nwverse/personal-agent-club/internal/provider/echo"
-	"github.com/nwverse/personal-agent-club/internal/provider/groq"
-	"github.com/nwverse/personal-agent-club/internal/serve"
+	"github.com/nwverse/ensemble/internal/core"
+	"github.com/nwverse/ensemble/internal/protocol"
+	"github.com/nwverse/ensemble/internal/provider"
+	"github.com/nwverse/ensemble/internal/provider/echo"
+	"github.com/nwverse/ensemble/internal/provider/groq"
+	"github.com/nwverse/ensemble/internal/serve"
 )
 
 func shortSockDir(t *testing.T) string {
@@ -262,7 +262,7 @@ func newScriptedAsync(name string) *scriptedAsyncProvider {
 func (p *scriptedAsyncProvider) Name() string       { return p.name }
 func (p *scriptedAsyncProvider) Connection() string { return protocol.ConnectionServer }
 func (p *scriptedAsyncProvider) Verify(context.Context, string) (provider.RemoteAccount, error) {
-	return provider.RemoteAccount{ExternalAccountID: "ext-" + p.name, DisplayName: "Async Bot"}, nil
+	return provider.RemoteAccount{ExternalAccountID: "ext-" + p.name, Alias: "Async Bot"}, nil
 }
 func (p *scriptedAsyncProvider) ListSessions(context.Context, string) ([]provider.RemoteSession, error) {
 	return []provider.RemoteSession{{ExternalID: "main", Title: "Main", Kind: protocol.KindMain, CanSend: true}}, nil
@@ -325,6 +325,32 @@ func (p *scriptedAsyncProvider) addAssistantReply(text string, running bool) {
 		Position:   int64(p.seq),
 	})
 	p.running = running
+}
+
+func TestFitMaxTextMarksCut(t *testing.T) {
+	body := strings.Repeat("长", 25000)
+	got := FitMaxText("", body)
+	if len16(got) > protocol.MaxText || !strings.HasSuffix(got, "\n[truncated]") || !strings.HasPrefix(body, strings.TrimSuffix(got, "\n[truncated]")) {
+		t.Fatalf("len16=%d suffix=%q", len16(got), got[max(0, len(got)-20):])
+	}
+	if got := FitMaxText("note", body); len16(got) > protocol.MaxText || !strings.HasSuffix(got, "[truncated]") {
+		t.Fatalf("with a prefix: len16=%d", len16(got))
+	}
+	short := strings.Repeat("长", protocol.MaxText)
+	if got := FitMaxText("", short); got != short {
+		t.Fatalf("a text within the limit changed: len16=%d", len16(got))
+	}
+	if got := FitMaxText("", "a 😀"); got != "a 😀" {
+		t.Fatalf("%q", got)
+	}
+	// A surrogate pair right at the cut is not split.
+	const notice = "\n[truncated]"
+	pairs := strings.Repeat("x", protocol.MaxText-len(notice)-1) + strings.Repeat("😀", 10)
+	got = FitMaxText("", pairs)
+	head := strings.TrimSuffix(got, notice)
+	if len16(got) > protocol.MaxText || !strings.HasSuffix(got, notice) || strings.Contains(head, "\uFFFD") || strings.Contains(head, "😀") {
+		t.Fatalf("len16=%d tail=%q", len16(got), got[max(0, len(got)-20):])
+	}
 }
 
 func TestHelpersContextAndPaging(t *testing.T) {

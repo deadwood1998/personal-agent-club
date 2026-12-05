@@ -8,12 +8,14 @@ import (
 	"errors"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf16"
 
-	"github.com/nwverse/personal-agent-club/internal/protocol"
-	"github.com/nwverse/personal-agent-club/internal/provider"
-	"github.com/nwverse/personal-agent-club/internal/store"
+	"github.com/nwverse/ensemble/internal/names"
+	"github.com/nwverse/ensemble/internal/protocol"
+	"github.com/nwverse/ensemble/internal/provider"
+	"github.com/nwverse/ensemble/internal/store"
 )
 
 const (
@@ -23,6 +25,8 @@ const (
 	grokBot                  = "grok_bot"
 	settingIdentity          = "browserIdentity"
 	settingAssistantBackends = "assistantBackendAccounts"
+	settingInboxAccountsOff  = "inboxAccountsOff"
+	settingInboxSince        = "inboxSince"
 	settingAssistantSessions = "assistantActiveSessions"
 )
 
@@ -42,13 +46,16 @@ func (s *Space) UpdateAccount(ctx context.Context, p protocol.UpdateAccountParam
 		if name == "" || len(utf16.Encode([]rune(name))) > maxDisplayName {
 			return protocol.Account{}, badInput("display_name must be 1 to 80 characters")
 		}
-		patch.DisplayName = &name
+		owner := names.SourceOwner
+		patch.DisplayName, patch.NameSource = &name, &owner
 	}
+	var nextControl Control
 	if p.AssistantControl != nil {
 		c, err := ParseControl(*p.AssistantControl)
 		if err != nil || *p.AssistantControl == "" {
-			return protocol.Account{}, badInput("assistant_control must be off, read, confirm or auto")
+			return protocol.Account{}, badInput("assistant_control must be off, read, confirm, follow or auto")
 		}
+		nextControl = c
 		level := string(c)
 		patch.AssistantControl = &level
 	}
@@ -74,11 +81,55 @@ func (s *Space) UpdateAccount(ctx context.Context, p protocol.UpdateAccountParam
 		}
 		patch.Status, patch.LastError = &st, &empty
 	}
-	if err := s.store.UpdateAccount(ctx, a.AccountID, patch, s.now()); err != nil {
+	var cleanDefaultModel *string
+	if p.DefaultModel != nil {
+		m, err := ValidateModelName(*p.DefaultModel)
+		if err != nil {
+			return protocol.Account{}, err
+		}
+		if m != "" && !s.SupportsModels(a.Provider) {
+			return protocol.Account{}, protocol.Unsupported("this provider does not support selecting a model").
+				Because(provider.CodeModelUnavailable)
+		}
+		cleanDefaultModel = &m
+	}
+	prevControl, _ := ParseControl(a.AssistantControl)
+	now := s.now()
+	if err := s.store.UpdateAccount(ctx, a.AccountID, patch, now); err != nil {
 		return protocol.Account{}, err
+	}
+	if p.AssistantControl != nil {
+		revoked := 0
+		if RevokesLeasesOnControlChange(nextControl) && (prevControl != nextControl || nextControl == ControlOff || nextControl == ControlRead) {
+			var revErr error
+			revoked, revErr = s.store.RevokeAccountFollowLeases(ctx, a.AccountID, "control_"+string(nextControl), now)
+			if revErr != nil {
+				return protocol.Account{}, revErr
+			}
+		}
+		s.RecordAudit(AuditEntry{
+			TimeMs:    now,
+			AccountID: a.AccountID,
+			Tool:      protocol.MethodClubAccountsUpdate,
+			Operation: OpManage,
+			Level:     nextControl,
+			Verdict:   Allow,
+			Reason:    "control_changed_to_" + string(nextControl),
+			LeaseUsed: revoked,
+		})
 	}
 	if p.AssistantBackend != nil {
 		if err := s.setAssistantBackend(ctx, a.AccountID, *p.AssistantBackend); err != nil {
+			return protocol.Account{}, err
+		}
+	}
+	if p.Inbox != nil {
+		if err := s.SetInboxAccount(ctx, a.AccountID, *p.Inbox); err != nil {
+			return protocol.Account{}, err
+		}
+	}
+	if cleanDefaultModel != nil {
+		if err := s.setAccountDefaultModel(ctx, a.AccountID, *cleanDefaultModel); err != nil {
 			return protocol.Account{}, err
 		}
 	}
@@ -104,7 +155,12 @@ func (s *Space) ReplaceCredential(ctx context.Context, p protocol.ReplaceCredent
 	if err != nil {
 		return protocol.Account{}, err
 	}
-	remote, err := adapter.Verify(ctx, cred)
+	var remote provider.RemoteAccount
+	err = s.withBrowserOp(ctx, adapter, cred, a.AccountID, true, func() error {
+		var verr error
+		remote, verr = adapter.Verify(ctx, cred)
+		return verr
+	})
 	s.observe(a.AccountID, err)
 	if err != nil {
 		return protocol.Account{}, verifyError(err)
@@ -144,8 +200,8 @@ func (s *Space) Live(ctx context.Context, p protocol.SessionParams) (protocol.Li
 		return protocol.LiveState{}, err
 	}
 	adapter, _ := s.club.opts.Registry.Get(sess.Provider)
-	ts, hasTS := adapter.(provider.TurnStater)
-	ls, hasLS := adapter.(provider.LiveStater)
+	ts, hasTS := provider.As[provider.TurnStater](adapter, provider.CapTurnState)
+	ls, hasLS := provider.As[provider.LiveStater](adapter, provider.CapLiveState)
 	if !hasTS && !hasLS {
 		return protocol.LiveState{}, nil
 	}
@@ -226,7 +282,7 @@ func (s *Space) deviceLogin() (provider.DeviceLogin, error) {
 	if err != nil {
 		return nil, err
 	}
-	d, ok := adapter.(provider.DeviceLogin)
+	d, ok := provider.As[provider.DeviceLogin](adapter, provider.CapDeviceLogin)
 	if !ok {
 		return nil, protocol.Unsupported("grok_bot has no sign-in in this build").Because(protocol.ReasonProviderUnavailable)
 	}
@@ -476,10 +532,20 @@ func callWithRefresh[T any](ctx context.Context, s *Space, accountID string, ada
 	return res, err
 }
 
+// CanStart reports whether accounts of providerName can open a new session with its first message (club.sessions.start).
+func (s *Space) CanStart(providerName string) bool {
+	adapter, err := s.adapter(providerName)
+	return err == nil && provider.CanStart(adapter)
+}
+
 // StartSession opens a new session with its first message on a provider implementing provider.SessionCreator.
 func (s *Space) StartSession(ctx context.Context, p protocol.StartSessionParams) (protocol.Session, error) {
 	text := strings.TrimSpace(p.Text)
 	title := strings.TrimSpace(p.Title)
+	explicitModel, err := ValidateModelName(p.Model)
+	if err != nil {
+		return protocol.Session{}, err
+	}
 	switch {
 	case p.AccountID == "":
 		return protocol.Session{}, badInput("account_id is required")
@@ -495,14 +561,26 @@ func (s *Space) StartSession(ctx context.Context, p protocol.StartSessionParams)
 	if acct.Status == protocol.AccountPaused {
 		return protocol.Session{}, protocol.Conflict("the account is paused").Because(protocol.ReasonAccountPaused)
 	}
+	if now := s.now(); quotaBlocksSend(s.quotaView(acct, now), now) {
+		return protocol.Session{}, protocol.Conflict(exhaustedSendMessage(acct, s.quotaView(acct, now), now)).Because(protocol.ReasonQuotaExhausted)
+	}
 	adapter, err := s.adapter(acct.Provider)
 	if err != nil {
 		return protocol.Session{}, err
 	}
-	sc, ok := adapter.(provider.SessionCreator)
-	if !ok {
+	sc, ok := provider.As[provider.SessionCreator](adapter, provider.CapStart)
+	if !ok || !provider.CanStart(adapter) {
 		return protocol.Session{}, protocol.Unsupported("club.sessions.start: provider does not support starting sessions").
 			Because(protocol.ReasonProviderUnavailable)
+	}
+	effectiveModel := explicitModel
+	if effectiveModel == "" {
+		effectiveModel = s.AccountDefaultModel(ctx, acct.AccountID)
+	}
+	scOpts, hasOpts := provider.As[provider.SessionCreatorWithOptions](adapter, provider.CapStartOptions)
+	if effectiveModel != "" && (!hasOpts || !provider.SupportsModels(adapter)) {
+		return protocol.Session{}, protocol.Unsupported("this provider does not support selecting a model").
+			Because(provider.CodeModelUnavailable)
 	}
 	cred, found, err := s.vault.Get(ctx, acct.AccountID)
 	if err != nil {
@@ -516,13 +594,29 @@ func (s *Space) StartSession(ctx context.Context, p protocol.StartSessionParams)
 		res  provider.SendResult
 	}
 	out, err := callWithRefresh(ctx, s, acct.AccountID, adapter, cred, func(c string) (createOut, error) {
-		rs, sr, e := sc.CreateSession(ctx, c, title, text)
-		return createOut{rs, sr}, e
+		var co createOut
+		err := s.withBrowserOp(ctx, adapter, c, acct.AccountID, true, func() error {
+			if hasOpts {
+				rs, sr, e := scOpts.CreateSessionWithOptions(ctx, c, text, provider.StartOptions{Title: title, Model: effectiveModel})
+				co = createOut{rs, sr}
+				return e
+			}
+			rs, sr, e := sc.CreateSession(ctx, c, title, text)
+			co = createOut{rs, sr}
+			return e
+		})
+		return co, err
 	})
 	if err != nil {
-		return protocol.Session{}, protocol.Failure(provider.CodeOf(err), "start session failed: "+provider.CodeOf(err))
+		code := provider.CodeOf(err)
+		return protocol.Session{}, protocol.Failure(code, "start session failed: "+code).Because(code)
 	}
 	s.noteQuota(acct.AccountID, out.res.Quota)
+	if usedModel := strings.TrimSpace(out.res.Model); usedModel != "" {
+		s.noteCurrentModel(ctx, acct.AccountID, usedModel)
+	} else if usedModel = strings.TrimSpace(out.sess.Ref["model"]); usedModel != "" {
+		s.noteCurrentModel(ctx, acct.AccountID, usedModel)
+	}
 	rows := sessionRows(acct, []provider.RemoteSession{out.sess})
 	if _, err := s.store.UpsertSessions(ctx, rows, s.now()); err != nil {
 		return protocol.Session{}, err
@@ -564,7 +658,7 @@ func (s *Space) InterruptSession(ctx context.Context, p protocol.SessionParams) 
 	if err != nil {
 		return err
 	}
-	intr, ok := adapter.(provider.Interrupter)
+	intr, ok := provider.As[provider.Interrupter](adapter, provider.CapInterrupt)
 	if !ok {
 		return protocol.Unsupported("club.sessions.interrupt: provider does not support interrupting sessions").
 			Because(protocol.ReasonProviderUnavailable)
@@ -600,7 +694,7 @@ func (s *Space) SupportsTools(ctx context.Context, accountID string) bool {
 	if err != nil {
 		return false
 	}
-	_, ok := adapter.(provider.ToolCaller)
+	_, ok := provider.As[provider.ToolCaller](adapter, provider.CapTools)
 	return ok
 }
 
@@ -614,11 +708,14 @@ func (s *Space) CallTools(ctx context.Context, accountID string, turns []provide
 	if acct.Status == protocol.AccountPaused {
 		return provider.ToolStepResult{}, true, protocol.Conflict("the account is paused").Because(protocol.ReasonAccountPaused)
 	}
+	if now := s.now(); quotaBlocksSend(s.quotaView(acct, now), now) {
+		return provider.ToolStepResult{}, true, protocol.Conflict(exhaustedSendMessage(acct, s.quotaView(acct, now), now)).Because(protocol.ReasonQuotaExhausted)
+	}
 	adapter, err := s.adapter(acct.Provider)
 	if err != nil {
 		return provider.ToolStepResult{}, false, err
 	}
-	tc, ok := adapter.(provider.ToolCaller)
+	tc, ok := provider.As[provider.ToolCaller](adapter, provider.CapTools)
 	if !ok {
 		return provider.ToolStepResult{}, false, nil
 	}
@@ -637,4 +734,63 @@ func (s *Space) CallTools(ctx context.Context, accountID string, turns []provide
 	}
 	s.noteQuota(acct.AccountID, res.Quota)
 	return res, true, nil
+}
+
+// InboxAccountsOff are the accounts whose chats the owner kept out of Persona's Inbox. Every account is in until
+// turned off, once the extension's switch is on.
+func (s *Space) InboxAccountsOff(ctx context.Context) map[string]bool {
+	raw, ok, err := s.store.Setting(ctx, settingInboxAccountsOff)
+	if err != nil || !ok {
+		return map[string]bool{}
+	}
+	var m map[string]bool
+	if json.Unmarshal([]byte(raw), &m) != nil || m == nil {
+		return map[string]bool{}
+	}
+	return m
+}
+
+// SetInboxAccount puts one account's chats into Persona's Inbox (on) or keeps them out (off).
+func (s *Space) SetInboxAccount(ctx context.Context, accountID string, on bool) error {
+	m := s.InboxAccountsOff(ctx)
+	if on {
+		delete(m, accountID)
+	} else {
+		m[accountID] = true
+	}
+	b, _ := json.Marshal(m)
+	if err := s.store.PutSetting(ctx, settingInboxAccountsOff, string(b)); err != nil {
+		return err
+	}
+	s.notify(nil)
+	return nil
+}
+
+// InboxSince is when the extension's Inbox switch was first seen on (unix ms); 0 while it is off.
+func (s *Space) InboxSince(ctx context.Context) int64 {
+	raw, ok, err := s.store.Setting(ctx, settingInboxSince)
+	if err != nil || !ok {
+		return 0
+	}
+	n, _ := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	return n
+}
+
+// MarkInboxSince records when the Inbox switch was first seen on (kept while it stays on) or forgets it (off), so
+// that turning it on does not bring a day's old chats into the Inbox as new.
+func (s *Space) MarkInboxSince(ctx context.Context, on bool) (int64, error) {
+	cur := s.InboxSince(ctx)
+	switch {
+	case on && cur == 0:
+		cur = s.now()
+		if err := s.store.PutSetting(ctx, settingInboxSince, strconv.FormatInt(cur, 10)); err != nil {
+			return 0, err
+		}
+	case !on && cur != 0:
+		if err := s.store.PutSetting(ctx, settingInboxSince, ""); err != nil {
+			return 0, err
+		}
+		cur = 0
+	}
+	return cur, nil
 }

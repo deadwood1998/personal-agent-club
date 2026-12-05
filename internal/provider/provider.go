@@ -7,15 +7,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
-	"github.com/nwverse/personal-agent-club/internal/protocol"
+	"github.com/nwverse/ensemble/internal/protocol"
 )
 
 // RemoteAccount is what Verify learns about the account a credential belongs to.
 type RemoteAccount struct {
 	ExternalAccountID string
-	DisplayName       string
+	// Alias is who the account is at the provider, without the provider's brand: a person's name or email, a bot's
+	// or agent's name; "" when the provider says nothing better than its brand. Club adds the brand (names.Stored).
+	Alias string
+	// DisplayName is the older, whole name ("Muse · Wren"), for an adapter outside this repository that still
+	// reports one; club reads its alias out of it (names.Split) when Alias is empty. Adapters here set Alias.
+	DisplayName string
 	// Quota is what the answer said about the account's allowance, when it says (as SendResult.Quota).
 	Quota []QuotaReading
 }
@@ -32,10 +39,28 @@ type RemoteSession struct {
 	Title            string
 	Kind             string // protocol.KindMain, KindSide, KindTask
 	ParentExternalID string
-	LastActivityMs   int64
-	CanSend          bool
-	AvatarURL        string
-	Ref              map[string]string
+	// LastActivityMs is the session's last activity as the service itself records it, 0 when the list gives no
+	// time. It must never be the time of the read: a list that has no time passes 0, and only the session's messages
+	// (their own times, or the time a new one was first seen) and the owner's sends move its rank.
+	LastActivityMs int64
+	// ActivityApprox says LastActivityMs is only a coarse reading of a relative label ("2h", "今天", a day), which
+	// moves with the clock while nothing happens. It then places a session the club sees for the first time and
+	// tells a sync which sessions to read, but never raises the rank of a session the club already has.
+	ActivityApprox bool
+	CanSend        bool
+	AvatarURL      string
+	// AvatarPending says the session has a picture of its own that this read could not make (AvatarURL is then ""):
+	// a ChatGPT Dot's, which only the signed-in page can fetch and scale, left for a later sync by the read's byte
+	// budget or a failed fetch. The club keeps the picture it already has rather than dropping it to the product's icon.
+	AvatarPending bool
+	Ref           map[string]string
+	// Unread is the service's own unread count for the session, as its app shows it (a Dot room's unread mark, a
+	// Gemini task's unread badge, a Duet channel's unread count, a Grok Bot's unread count); UnreadKnown says the list
+	// reported it at all. A service that marks a session unread without a count reports 1. A session whose unread
+	// state the service does not keep, or that this read could not tell, leaves UnreadKnown false: never 0 for "don't
+	// know", which would read as "read on the service".
+	Unread      int
+	UnreadKnown bool
 }
 
 // SessionRef is the session's address.
@@ -55,7 +80,17 @@ type RemoteMessage struct {
 }
 
 // ListOptions bound ListMessages.
-type ListOptions struct{ Limit int }
+type ListOptions struct {
+	Limit int
+	// Known is what the caller already keeps in full, by ExternalID: the stored text's length in UTF-16 code units
+	// (as protocol.Block.FullChars counts it) for messages none of whose blocks is flagged truncated. A provider that
+	// reads long messages in extra requests may skip one already kept this long; others ignore it. nil knows nothing.
+	// Only a StoredTextsWanter is told.
+	Known map[string]int
+	// Partial is the stored text of the messages the caller keeps only the beginning of (a block flagged truncated),
+	// by ExternalID, so a provider can resume reading one from where the stored text ends; others ignore it.
+	Partial map[string]string
+}
 
 // RemotePage is one read of a session's messages.
 type RemotePage struct {
@@ -65,9 +100,12 @@ type RemotePage struct {
 }
 
 // Outgoing is one message to send. ClientID is the caller's dedupe id; providers that take one pass it on.
+// Model is the model to select before sending when explicitly asked or configured as the account's default; "" keeps
+// the provider's/page's current model.
 type Outgoing struct {
 	ClientID string
 	Text     string
+	Model    string
 }
 
 // Turn is one stored turn handed to a provider that keeps no transcript (WantsHistory).
@@ -102,18 +140,83 @@ type SendResult struct {
 	Error string
 	// Quota is what the provider's answer said about the account's allowance, when it says.
 	Quota []QuotaReading
+	// Model is the model actually selected for this send, when the provider reports it.
+	Model string
 }
 
 // QuotaReading is one dimension of an account's allowance as a provider's answer reported it (Groq's rate limit
-// headers, for example).
+// headers, Grok Bot's usage status, Claude's /usage, ChatGPT's /wham/usage, etc.).
 type QuotaReading struct {
-	Kind      string // protocol.QuotaKindTokens, QuotaKindRequests, ...
+	Kind      string // protocol.QuotaKindTokens, QuotaKindRequests, QuotaKindCredits, QuotaKindWindow
 	Limit     float64
 	Remaining float64
 	// ResetsAt is when the window resets (Unix ms), 0 when not said.
 	ResetsAt int64
-	// Window names the window ("minute", "day"), when known.
+	// Window names the window ("minute", "5h", "day", "week", "month"), when known.
 	Window string
+	// Exhausted marks a reading whose provider explicitly refuses further sends even when Remaining > 0.
+	Exhausted bool
+	// SourceNote identifies where the reading came from (e.g. endpoint or header group), optional.
+	SourceNote string
+}
+
+// QuotaReader reads an account's current allowance from the provider, read-only (best-effort during sync).
+type QuotaReader interface {
+	ReadQuota(ctx context.Context, credential string) ([]QuotaReading, error)
+}
+
+// BoxState is the read-only run state of an agent's cloud sandbox or computer, when its service reports one
+// without waking a sleeping environment.
+type BoxState struct {
+	State                string // running | starting | paused | stopped | unknown
+	Image                string
+	ImageUpdateAvailable bool
+	SourceNote           string
+	// TaskMode is whether the service's task / agent mode is enabled on the account (Gemini Spark), nil when not said.
+	TaskMode *bool
+	// InternetAccess is whether the remote computer is allowed outbound network access (Gemini W8adn), nil when not said.
+	InternetAccess *bool
+	// Running, Waiting, Ready count the remote computer's tasks by status when reported (Gemini MaZiqc).
+	Running int
+	Waiting int
+	Ready   int
+	// SettingsURL is the direct settings page for the remote computer (https://gemini.google.com/gemini-spark).
+	SettingsURL string
+	// SessionID, SessionTitle, SessionURL identify the kept or active remote computer session when known.
+	SessionID    string
+	SessionTitle string
+	SessionURL   string
+}
+
+// BoxStater reads the current cloud sandbox state read-only without starting or waking it.
+type BoxStater interface {
+	BoxState(ctx context.Context, credential string) (BoxState, error)
+}
+
+// BoxStateSupporter lets an adapter that statically implements BoxStater (such as browser.Adapter) report whether its
+// site actually supports BoxState.
+type BoxStateSupporter interface {
+	SupportsBoxState() bool
+}
+
+// ComputerRunResult is the outcome of running an owner-confirmed command in a provider's dedicated remote computer session.
+type ComputerRunResult struct {
+	Status     SendStatus
+	SessionID  string
+	SessionURL string
+	TurnID     string
+	Output     string
+	ExitCode   int
+	DurationMs int64
+	Answered   bool
+	Error      string
+}
+
+// ComputerRunner executes an owner-confirmed shell command in the provider's dedicated remote computer session without
+// disturbing its main chat.
+type ComputerRunner interface {
+	SupportsComputer() bool
+	RunComputer(ctx context.Context, credential, command string) (ComputerRunResult, error)
 }
 
 // Adapter is one provider. A call that returns an *Error was refused by the provider (nothing was accepted); any
@@ -217,16 +320,168 @@ type SessionCreator interface {
 	CreateSession(ctx context.Context, credential string, title, text string) (RemoteSession, SendResult, error)
 }
 
+// StartOptions are optional parameters for opening a new session.
+type StartOptions struct {
+	Title string
+	// Model is the model to select before sending the first message; "" keeps the page's/provider's current model.
+	Model string
+}
+
+// SessionCreatorWithOptions is an optional extension of SessionCreator that honors StartOptions (such as Model).
+type SessionCreatorWithOptions interface {
+	SessionCreator
+	CreateSessionWithOptions(ctx context.Context, credential string, text string, opts StartOptions) (RemoteSession, SendResult, error)
+}
+
+// ModelOption is one selectable model reported by a provider for an account.
+type ModelOption struct {
+	ID          string
+	Name        string
+	Description string
+	Current     bool
+	Disabled    bool
+}
+
+// ModelCatalog is the models a provider currently offers for an account, and which one is selected now.
+type ModelCatalog struct {
+	Current string
+	Models  []ModelOption
+}
+
+// ModelLister reads the models currently available for an account (read-only).
+type ModelLister interface {
+	ListModels(ctx context.Context, credential string) (ModelCatalog, error)
+}
+
+// ModelSupporter lets an adapter that statically implements ModelLister (such as browser.Adapter) report whether its
+// site actually supports model discovery and selection.
+type ModelSupporter interface {
+	SupportsModels() bool
+}
+
+// SupportsModels reports whether a can discover and select models.
+func SupportsModels(a Adapter) bool {
+	if _, ok := As[ModelLister](a, CapModels); !ok {
+		return false
+	}
+	if ms, ok := a.(ModelSupporter); ok {
+		return ms.SupportsModels()
+	}
+	return true
+}
+
+// Pending action kinds and decisions for in-page confirmation/permission cards (e.g. Gemini Tasks Run Command).
+const (
+	ActionKindRunCommand    = "run_command"
+	ActionKindConfirmAction = "confirm_action"
+	// ActionKindChoice: a card (or a reply) that offers choices as buttons; resolved with ActionDecisionOption.
+	ActionKindChoice = "choice"
+
+	ActionDecisionAllow = "allow"
+	ActionDecisionDeny  = "deny"
+	// ActionDecisionOption prefixes a choice's 1-based number: "option:2" picks a choice card's second option.
+	ActionDecisionOption = "option:"
+)
+
+// ParseActionDecision normalizes decision: "allow", "deny", or "option:N" (N from 1 to max(options, 1)); ok is false
+// for anything else. option is N for an option decision, else 0.
+func ParseActionDecision(decision string) (norm string, option int, ok bool) {
+	d := strings.ToLower(strings.TrimSpace(decision))
+	switch d {
+	case ActionDecisionAllow, ActionDecisionDeny:
+		return d, 0, true
+	}
+	rest, found := strings.CutPrefix(d, ActionDecisionOption)
+	if !found {
+		return "", 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(rest))
+	if err != nil || n < 1 || n > 20 {
+		return "", 0, false
+	}
+	return ActionDecisionOption + strconv.Itoa(n), n, true
+}
+
+// PendingAction describes one in-page confirmation/permission card currently waiting for user action.
+type PendingAction struct {
+	SessionID  string
+	Kind       string // ActionKindRunCommand | ActionKindConfirmAction
+	Title      string
+	Command    string
+	Prompt     string
+	Summary    string
+	AllowLabel string
+	DenyLabel  string
+	// Options are a choice card's buttons, in order (ActionKindChoice only).
+	Options     []string
+	Fingerprint string
+}
+
+// ResolveActionResult is the outcome of clicking Allow or Don't allow on a pending in-page confirmation card.
+type ResolveActionResult struct {
+	Resolved           bool
+	Decision           string // ActionDecisionAllow | ActionDecisionDeny
+	Fingerprint        string
+	CurrentFingerprint string
+	Settled            bool
+	Card               *PendingAction
+}
+
+// PendingActionHandler is an optional capability of a provider that can inspect and resolve in-page confirmation
+// cards (such as Gemini Tasks Run Command Allow / Don't allow cards) with TOCTOU fingerprint verification.
+type PendingActionHandler interface {
+	SupportsPendingActions() bool
+	ReadPendingAction(ctx context.Context, credential string, session SessionRef) (*PendingAction, error)
+	ResolvePendingAction(ctx context.Context, credential string, session SessionRef, decision, expectedFingerprint string) (ResolveActionResult, error)
+}
+
+// SupportsPendingActions reports whether a can inspect and resolve in-page pending confirmation cards.
+func SupportsPendingActions(a Adapter) bool {
+	h, ok := As[PendingActionHandler](a, CapPendingActions)
+	return ok && h.SupportsPendingActions()
+}
+
+// StartSupporter lets an adapter that statically implements SessionCreator (such as browser.Adapter, for every site
+// it drives) report whether it can actually start a session; an adapter without it that implements SessionCreator
+// can.
+type StartSupporter interface {
+	SupportsStart() bool
+}
+
+// CanStart reports whether a can open a new session with its first message (SessionCreator, and SupportsStart when
+// it tells).
+func CanStart(a Adapter) bool {
+	if _, ok := As[SessionCreator](a, CapStart); !ok {
+		return false
+	}
+	if ss, ok := a.(StartSupporter); ok {
+		return ss.SupportsStart()
+	}
+	return true
+}
+
 // HistoryWanter is a provider that keeps no transcript: the core passes the stored turns with each send and keeps
 // what it answers.
 type HistoryWanter interface {
 	WantsHistory() bool
 }
 
+// StoredTextsWanter is a provider that reads long messages in extra requests and wants ListOptions.Known and
+// ListOptions.Partial filled in; for the others the caller does not read the store for them.
+type StoredTextsWanter interface {
+	WantsStoredTexts() bool
+}
+
 // CredentialRefresher swaps a refused credential for a fresh one ("" when it cannot be refreshed). An error means
 // the provider refused the refresh.
 type CredentialRefresher interface {
 	RefreshCredential(ctx context.Context, credential string) (string, error)
+}
+
+// CredentialPinner binds a credential to the account it was paired as when it does not yet say so; changed is
+// false when nothing had to be done.
+type CredentialPinner interface {
+	PinCredential(credential, externalAccountID string) (pinned string, changed bool)
 }
 
 // WatchEvent is what a watch reports about a session.
@@ -269,10 +524,130 @@ const (
 
 // More codes the adapters use.
 const (
-	CodeNetworkError  = "NETWORK_ERROR"
+	CodeNetworkError = "NETWORK_ERROR"
+	// CodeBrowserBusy: the bound computer is reachable, but its browser channel or script execution was busy or timed
+	// out before answering (distinct from the computer being offline or unreachable).
+	CodeBrowserBusy   = "BROWSER_BUSY"
 	CodeUpstreamError = "UPSTREAM_ERROR"
 	CodeRequestFailed = "REQUEST_FAILED"
+	// CodeHumanCheck: the site put a human verification (Google's "unusual traffic" page, a reCAPTCHA, Cloudflare's
+	// "Verify you are human") in front of a browser-driven agent. Unlike a rate limit it does not pass by waiting: a
+	// person has to solve it in that browser.
+	CodeHumanCheck = "HUMAN_CHECK_REQUIRED"
+	// CodeTaskMode: a new session was to be opened in the agent's task mode (Gemini's 任务 / Tasks, which runs on its
+	// remote computer) and the page would not switch to it. Nothing was typed or sent, and it never falls back to a
+	// plain chat in its place.
+	CodeTaskMode = "TASK_MODE_UNAVAILABLE"
+	// CodeModelUnavailable: a requested model (explicitly passed or configured as the account's default) is not
+	// offered by this account or could not be selected in the page's model picker. Nothing was typed or sent, and it
+	// never silently falls back to another model.
+	CodeModelUnavailable = "MODEL_UNAVAILABLE"
+	// CodeStartUnconfirmed: a new session's first message may have gone, but the new session could not be named.
+	// Starting again could start it twice: the next sync shows it if it went.
+	CodeStartUnconfirmed = "START_UNCONFIRMED"
+	// CodeNoPendingAction: the session currently has no active pending confirmation card on the page.
+	CodeNoPendingAction = "NO_PENDING_ACTION"
+	// CodeFingerprintMismatch: the pending confirmation card on the page changed between read and resolve (TOCTOU guard).
+	CodeFingerprintMismatch = "FINGERPRINT_MISMATCH"
 )
+
+// UnreadClearer clears the service's own unread mark of a session, as opening it in the service's app does (Gemini's
+// unread_metadata update, a Dot room's read mark, a Duet channel's mark_read, a Grok Bot's client state): it never
+// sends a message, never changes what the session holds and never reloads a page over and over. A session the service
+// keeps no unread mark for answers nil.
+type UnreadClearer interface {
+	ClearUnread(ctx context.Context, credential string, session SessionRef) error
+}
+
+// UnreadSupporter lets an adapter that statically implements UnreadClearer (such as browser.Adapter, for every site
+// it drives) say what its site actually does: whether its lists report the service's unread state
+// (RemoteSession.UnreadKnown) and whether ClearUnread does anything there.
+type UnreadSupporter interface {
+	ReportsUnread() bool
+	SupportsUnreadClear() bool
+}
+
+// ReadClearsUnread is an adapter whose ListMessages opens the session in the service's app (Muse's thread page), so
+// reading a session in a sync already clears the service's own unread mark. A read mark that appears on the service
+// after such a read may be the sync's own, not the owner's, so it is never taken as the owner reading it there.
+type ReadClearsUnread interface {
+	ReadingClearsUnread() bool
+}
+
+// CanClearUnread reports whether a can clear the service's own unread mark (UnreadClearer, and SupportsUnreadClear
+// when it tells).
+func CanClearUnread(a Adapter) bool {
+	if _, ok := As[UnreadClearer](a, CapUnread); !ok {
+		return false
+	}
+	if us, ok := a.(UnreadSupporter); ok {
+		return us.SupportsUnreadClear()
+	}
+	return true
+}
+
+// ReportsUnread reports whether a's lists say the service's own unread state (UnreadSupporter.ReportsUnread; an
+// adapter that does not tell is taken to report it when it can clear it).
+func ReportsUnread(a Adapter) bool {
+	if !Offers(a, CapUnread) {
+		return false
+	}
+	if us, ok := a.(UnreadSupporter); ok {
+		return us.ReportsUnread()
+	}
+	_, ok := a.(UnreadClearer)
+	return ok
+}
+
+// ReadingClearsUnread reports whether a's ListMessages clears the service's own unread mark (ReadClearsUnread).
+func ReadingClearsUnread(a Adapter) bool {
+	r, ok := a.(ReadClearsUnread)
+	return ok && r.ReadingClearsUnread()
+}
+
+// MachineBound is a provider that runs on one of the owner's computers (a browser-driven one): the computer a
+// credential names, and the browser backend on it. Neither is a secret; "" when the credential names none.
+type MachineBound interface {
+	Machine(credential string) (machineID, backend string)
+}
+
+// BrowserOpener is an optional capability of a browser-backed provider that opens the service's page in the account's
+// browser tab space on its bound computer and brings it to front so the user can complete a human check or sign-in via
+// Live Screen.
+type BrowserOpener interface {
+	OpenForUser(ctx context.Context, credential string) error
+}
+
+// BrowserMachineLister is an optional capability of a browser-driven adapter: the computers its driver reaches
+// (club.browser.machines).
+type BrowserMachineLister interface {
+	BrowserMachines(ctx context.Context) ([]protocol.BrowserMachine, error)
+}
+
+// ResidentTab describes an open browser tab slot held by a browser-backed Adapter that is currently idle and eligible
+// for reclamation without losing profile cookies, origin localStorage, or in-flight work.
+type ResidentTab struct {
+	Closer     IdleTabCloser
+	MachineID  string
+	Backend    string
+	Key        string
+	LastUsed   time.Time
+	IdleExpiry time.Time // non-zero when Idle policy is set: when this tab becomes idle-expired
+	MaxKeep    int       // >0 when MaxResident caps concurrent warm tabs on (MachineID, Backend)
+}
+
+// IdleTabCloser is implemented by browser-backed Adapters that track open tab slots and can close idle or excess slots
+// on demand under the computer's browser gate.
+type IdleTabCloser interface {
+	IdleTabs(now time.Time) []ResidentTab
+	CloseIdleTab(ctx context.Context, key string) bool
+}
+
+// CredentialForgetter is an optional capability allowing an Adapter to drop cached in-memory metadata when an account
+// is unpaired.
+type CredentialForgetter interface {
+	ForgetCredential(credential string)
+}
 
 // Error is a provider's refusal or failure. Code is safe to show and log; it never carries a credential or a
 // message body.
@@ -282,6 +657,9 @@ type Error struct {
 	Retryable  bool
 	// RetryAfter is how long a rate-limited provider asked to wait (Retry-After), 0 when not said.
 	RetryAfter time.Duration
+	// ReadLimit says a rate limit only throttled a read (a list of conversations, a page), not the account: it says
+	// nothing of the account's quota, so the club neither shows the account as exhausted nor holds its sends back.
+	ReadLimit bool
 }
 
 func (e *Error) Error() string {
@@ -304,4 +682,12 @@ func CodeOf(err error) string {
 func IsRefusal(err error) bool {
 	var e *Error
 	return errors.As(err, &e)
+}
+
+// EntrySiblings is an optional capability of an Adapter whose login is also other providers' entries with the same
+// credential (one ChatGPT login is Dots, ChatGPT Work and ChatGPT chat). Siblings are those providers: once an account
+// of this provider syncs, the club adds each sibling's account once, bound to the same credential, and never again
+// after the owner removes one.
+type EntrySiblings interface {
+	Siblings() []string
 }

@@ -1,20 +1,23 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf16"
 
-	"github.com/nwverse/personal-agent-club/internal/protocol"
-	"github.com/nwverse/personal-agent-club/internal/provider"
-	"github.com/nwverse/personal-agent-club/internal/store"
-	"github.com/nwverse/personal-agent-club/internal/vault"
+	"github.com/nwverse/ensemble/internal/names"
+	"github.com/nwverse/ensemble/internal/protocol"
+	"github.com/nwverse/ensemble/internal/provider"
+	"github.com/nwverse/ensemble/internal/store"
+	"github.com/nwverse/ensemble/internal/vault"
 )
 
 const (
@@ -39,20 +42,37 @@ type Space struct {
 	store store.Store
 	vault vault.Vault
 
-	mu         sync.Mutex
-	syncing    map[string]*flight[struct{}]
-	refreshing map[string]*flight[string]
-	fetchedAt  map[string]int64
-	watching   map[string]context.CancelFunc
-	live       map[string]*liveEntry
-	logins     map[string]*login
-	quota      map[string]*quotaState
+	mu             sync.Mutex
+	addMu          sync.Mutex
+	asyncSyncMu    sync.Mutex
+	asyncSyncQueue []string
+	asyncSyncBusy  bool
+	sshMu          sync.Mutex
+	modelsMu       sync.Mutex
+	syncing        map[string]*flight[struct{}]
+	bgSyncing      map[string]bool
+	refreshing     map[string]*flight[string]
+	fetchedAt      map[string]int64
+	readAt         map[string]int64 // when a sync last read each session's messages (fetchedAt also counts failed reads)
+	watching       map[string]context.CancelFunc
+	live           map[string]*liveEntry
+	logins         map[string]*login
+	quota          map[string]*quotaState
+	quotaCheckedAt map[string]int64
+
+	burstWrites       map[string][]int64
+	burstReqSeen      map[string]int64
+	consumedReqLeases map[string]consumedLeaseEntry
+	audits            []AuditEntry
+
+	unread unreadClears // guarded by mu
 }
 
 func newSpace(name string, c *Club, st store.Store, v vault.Vault) *Space {
 	return &Space{name: name, club: c, store: st, vault: v, syncing: map[string]*flight[struct{}]{},
-		refreshing: map[string]*flight[string]{}, fetchedAt: map[string]int64{}, watching: map[string]context.CancelFunc{},
-		live: map[string]*liveEntry{}, logins: map[string]*login{}, quota: map[string]*quotaState{}}
+		bgSyncing: map[string]bool{}, refreshing: map[string]*flight[string]{}, fetchedAt: map[string]int64{}, readAt: map[string]int64{}, watching: map[string]context.CancelFunc{},
+		live: map[string]*liveEntry{}, logins: map[string]*login{}, quota: map[string]*quotaState{},
+		quotaCheckedAt: map[string]int64{}}
 }
 
 // flight is one call others may join.
@@ -64,11 +84,23 @@ type flight[T any] struct {
 
 // join runs f once per key at a time: a second caller waits for the running one and gets its answer.
 func join[T any](mu *sync.Mutex, m map[string]*flight[T], key string, f func() (T, error)) (T, error) {
+	v, _, err := joinCtx(context.Background(), mu, m, key, f)
+	return v, err
+}
+
+// joinCtx is join with context cancellation while waiting on an already-running flight, and reports whether this
+// caller joined an existing flight rather than starting a fresh one.
+func joinCtx[T any](ctx context.Context, mu *sync.Mutex, m map[string]*flight[T], key string, f func() (T, error)) (T, bool, error) {
 	mu.Lock()
 	if running := m[key]; running != nil {
 		mu.Unlock()
-		<-running.done
-		return running.val, running.err
+		select {
+		case <-running.done:
+			return running.val, true, running.err
+		case <-ctx.Done():
+			var zero T
+			return zero, true, ctx.Err()
+		}
 	}
 	fl := &flight[T]{done: make(chan struct{})}
 	m[key] = fl
@@ -78,7 +110,7 @@ func join[T any](mu *sync.Mutex, m map[string]*flight[T], key string, f func() (
 	delete(m, key)
 	mu.Unlock()
 	close(fl.done)
-	return fl.val, fl.err
+	return fl.val, false, fl.err
 }
 
 // Name is the space's name.
@@ -118,8 +150,9 @@ func (s *Space) Status(ctx context.Context) (protocol.StatusResult, error) {
 	}
 	out := protocol.StatusResult{Enabled: true, Providers: s.club.opts.Registry.List(), Accounts: []protocol.Account{}}
 	backends := s.assistantBackends(ctx)
+	titles := titlesOf(accounts)
 	for _, a := range accounts {
-		pa, err := s.accountViewWithBackends(ctx, a, backends)
+		pa, err := s.accountViewWithBackends(ctx, a, backends, titles)
 		if err != nil {
 			return protocol.StatusResult{}, err
 		}
@@ -132,19 +165,87 @@ func (s *Space) Status(ctx context.Context) (protocol.StatusResult, error) {
 }
 
 func (s *Space) accountView(ctx context.Context, a store.Account) (protocol.Account, error) {
-	return s.accountViewWithBackends(ctx, a, s.assistantBackends(ctx))
+	accounts, err := s.store.ListAccounts(ctx)
+	if err != nil {
+		return protocol.Account{}, err
+	}
+	if !slices.ContainsFunc(accounts, func(x store.Account) bool { return x.AccountID == a.AccountID }) {
+		accounts = append(accounts, a)
+	}
+	return s.accountViewWithBackends(ctx, a, s.assistantBackends(ctx), titlesOf(accounts))
 }
 
-func (s *Space) accountViewWithBackends(ctx context.Context, a store.Account, backends map[string]bool) (protocol.Account, error) {
+// accountTitles are each account's display names as Persona and the pages show them (names.Distinct), in Chinese
+// (names.Default) and English: the owner's own name as typed, else the provider's brand and the account's alias,
+// numbered where two would read the same.
+type accountTitles struct{ zh, en map[string]string }
+
+func titlesOf(accounts []store.Account) accountTitles {
+	in := make([]names.Account, 0, len(accounts))
+	for _, a := range accounts {
+		in = append(in, names.Account{ID: a.AccountID, Provider: a.Provider, Stored: a.DisplayName, Source: a.NameSource,
+			CreatedAt: a.CreatedAt})
+	}
+	return accountTitles{zh: names.Distinct(names.Default, in), en: names.Distinct("en", in)}
+}
+
+func (s *Space) accountViewWithBackends(ctx context.Context, a store.Account, backends map[string]bool, titles accountTitles) (protocol.Account, error) {
 	sessions, err := s.store.AccountSessions(ctx, a.AccountID)
 	if err != nil {
 		return protocol.Account{}, err
 	}
 	control, _ := ParseControl(a.AssistantControl)
-	return protocol.Account{AccountID: a.AccountID, Provider: a.Provider, DisplayName: cmpOr(a.DisplayName, a.Provider),
-		Status: a.Status, ExternalAccountID: a.ExternalAccountID, LastSyncedAt: a.LastSyncedAt, LastError: a.LastError,
+	now := s.now()
+	curModel, availModels, modelsCheckedAt := s.AccountModelCatalog(ctx, a.AccountID)
+	return protocol.Account{AccountID: a.AccountID, Provider: a.Provider, DisplayName: cmp.Or(titles.zh[a.AccountID], names.Title(names.Default, a.Provider, a.DisplayName, a.NameSource)),
+		DisplayNameEn: cmp.Or(titles.en[a.AccountID], names.Title("en", a.Provider, a.DisplayName, a.NameSource)),
+		OwnerName:     ownerName(a),
+		Email:         accountEmail(a),
+		Status:        a.Status, ExternalAccountID: a.ExternalAccountID, LastSyncedAt: a.LastSyncedAt, LastError: a.LastError,
 		SessionCount: len(sessions), AssistantControl: string(control), AssistantBackend: backends[a.AccountID],
-		ShowQuota: a.ShowQuota, QuotaDisplay: a.QuotaDisplay, Quota: s.quotaView(a, s.now())}, nil
+		InboxOff: s.InboxAccountsOff(ctx)[a.AccountID], ShowQuota: a.ShowQuota, QuotaDisplay: a.QuotaDisplay, Quota: s.quotaView(a, now),
+		Usage:           s.accountUsage(ctx, a.AccountID, now),
+		AvatarURL:       ownAvatar(sessions),
+		DefaultModel:    s.AccountDefaultModel(ctx, a.AccountID),
+		CurrentModel:    curModel,
+		AvailableModels: availModels,
+		ModelsCheckedAt: modelsCheckedAt}, nil
+}
+
+// accountEmail is the account's email address when known: first from a shortened email alias (names.Email), and for
+// Gemini accounts also from ExternalAccountID ("gemini:<email>") so legacy single-account rows, name+email titles and
+// owner-renamed Gemini accounts still expose which Google account they belong to.
+func accountEmail(a store.Account) string {
+	if e := names.Email(a.Provider, a.DisplayName, a.NameSource); e != "" {
+		return e
+	}
+	if a.Provider == "gemini_tasks" {
+		if e, ok := strings.CutPrefix(strings.TrimSpace(a.ExternalAccountID), "gemini:"); ok {
+			e = strings.ToLower(strings.TrimSpace(e))
+			if strings.Contains(e, "@") && !strings.ContainsAny(e, " \t\n") {
+				return e
+			}
+		}
+	}
+	return ""
+}
+
+// ownAvatar is the account's own picture as its service gave it: the one picture all its listed main conversations
+// share (a Grok Bot account with one bot: that bot's avatar from the roster, kept on its sessions and refreshed by
+// every successful sync). "" when they carry none or several different ones (bots of teammates, rooms): the account
+// then shows its product's icon or its letters (names.Avatar).
+func ownAvatar(sessions []store.Session) string {
+	own := ""
+	for _, r := range sessions {
+		if r.IsHidden || r.Kind != protocol.KindMain || names.Avatar(names.Default, r.Provider, r.AvatarURL).Own == "" {
+			continue
+		}
+		if own != "" && own != r.AvatarURL {
+			return ""
+		}
+		own = r.AvatarURL
+	}
+	return own
 }
 
 // Sessions is agentsrc.sessions.
@@ -171,11 +272,65 @@ func (s *Space) Sessions(ctx context.Context) (protocol.SessionsResult, error) {
 	return out, nil
 }
 
+// Session is one session as Sessions lists it, looked up by its key with no listing limit: one of a listed account,
+// not hidden. ok is false when there is no such session.
+func (s *Space) Session(ctx context.Context, key string) (protocol.Session, bool, error) {
+	r, ok, err := s.store.Session(ctx, key)
+	if err != nil || !ok || r.IsHidden {
+		return protocol.Session{}, false, err
+	}
+	v := sessionView(r)
+	if a, ok, err := s.store.Account(ctx, r.AccountID); err == nil && ok {
+		v.Quota = s.quotaView(a, s.now())
+	}
+	return v, true, nil
+}
+
+// NormalizeSessionStatus maps a provider's raw session status (such as Gemini MaZiqc's "running", "waiting", "ready")
+// to the canonical protocol run status ("running", "waiting", "idle", or "" when unknown).
+func NormalizeSessionStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "running", "in_progress", "working":
+		return protocol.SessionStatusRunning
+	case "waiting", "waiting_for_user", "needs_attention", "pending_confirmation":
+		return protocol.SessionStatusWaiting
+	case "ready", "idle", "done", "completed":
+		return protocol.SessionStatusIdle
+	default:
+		return ""
+	}
+}
+
 func sessionView(r store.Session) protocol.Session {
-	return protocol.Session{SessionKey: r.SessionKey, AccountID: r.AccountID, Provider: r.Provider, Title: r.Title,
+	status := NormalizeSessionStatus(r.Ref["status"])
+	var pendingSummary, pendingFP string
+	if status == protocol.SessionStatusWaiting {
+		pendingSummary = strings.TrimSpace(r.Ref["pending_action_summary"])
+		pendingFP = strings.TrimSpace(r.Ref["pending_action_fingerprint"])
+	}
+	v := protocol.Session{SessionKey: r.SessionKey, AccountID: r.AccountID, Provider: r.Provider, Title: r.Title,
 		Kind: r.Kind, ParentSessionKey: r.ParentSessionKey, CanSend: r.CanSend, UnreadCount: r.UnreadCount,
-		RankTimeMs: r.RankTimeMs, AvatarURL: r.AvatarURL, PreviewText: prefix16(r.PreviewText, previewChars),
-		PreviewIsMine: r.PreviewIsMine, OnTopRankTimeMs: r.OnTopRankTimeMs}
+		RankTimeMs: r.RankTimeMs, AvatarURL: sessionAvatar(r), PreviewText: prefix16(r.PreviewText, previewChars),
+		PreviewIsMine: r.PreviewIsMine, OnTopRankTimeMs: r.OnTopRankTimeMs, Model: strings.TrimSpace(r.Ref["model"]),
+		Status: status, PendingActionSummary: pendingSummary, PendingActionFingerprint: pendingFP}
+	if r.PlatformUnreadKnown {
+		n := r.PlatformUnread
+		v.PlatformUnreadCount, v.PlatformUnreadAtMs = &n, r.PlatformUnreadAt
+	}
+	return v
+}
+
+// sessionAvatar is a conversation's picture on Persona's Agents page (agentsrc.sessions avatarUrl, which the hub
+// fetches or decodes and draws), in names.Avatar's order: the agent's own picture as its service listed it, else the
+// official icon of its product (an https address or bundled mark PNG data URL, with nothing of the account in it).
+// Without either it stays empty and Persona draws the title's first letter: a plain letter tile, as a data URL on every
+// row, would weigh several kilobytes a row.
+func sessionAvatar(r store.Session) string {
+	p := names.Avatar(names.Default, r.Provider, r.AvatarURL)
+	if p.Own != "" {
+		return p.Own
+	}
+	return names.ProductAvatar(r.Provider)
 }
 
 // prefix16 is the first n UTF-16 code units of s, as the gateway's JavaScript cuts a preview.
@@ -253,16 +408,98 @@ func (s *Space) Messages(ctx context.Context, p protocol.MessagesParams) (protoc
 	if hasMore && len(rows) > 0 {
 		page.NextCursor = encodeCursor(rows[0])
 	}
-	if before == nil {
-		local, err := s.store.LocalMessages(ctx, sess.SessionKey, s.now()-localEchoWindowMs)
-		if err != nil {
-			return protocol.MessagePage{}, err
-		}
-		for _, o := range local {
-			page.Messages = append(page.Messages, localMessage(o))
+	local, err := s.store.LocalMessages(ctx, sess.SessionKey, s.now()-localEchoWindowMs)
+	if err != nil {
+		return protocol.MessagePage{}, err
+	}
+	page.Messages = mergeLocal(page.Messages, pageLocal(local, rows, hasMore, before))
+	return page, nil
+}
+
+// pageLocal is the part of the sends not echoed yet (oldest first) that belongs to a page of stored rows (oldest
+// first): those from the page's oldest row's time on (or from the start, on the last page) and, on a page asked
+// for before a cursor, before the cursor's time. Each send so shows on exactly one page, in time with the stored
+// messages around it, however old it is: a failed send of last week is not the newest message. A send the owner
+// cancelled (agentsrc.delete_message) is not shown at all.
+func pageLocal(local []store.Outbox, rows []store.Message, hasMore bool, before *store.Cursor) []store.Outbox {
+	var out []store.Outbox
+	for _, o := range local {
+		switch {
+		case o.Status == protocol.LocalFailed && o.LastError == CodeCancelled:
+		case hasMore && len(rows) > 0 && o.CreatedAt < rows[0].CreateTimeMs:
+		case before != nil && o.CreatedAt >= before.CreateTimeMs:
+		default:
+			out = append(out, o)
 		}
 	}
-	return page, nil
+	return out
+}
+
+// mergeLocal puts the sends (oldest first) among msgs (oldest first) by time; a send goes after the stored messages
+// of its own millisecond.
+func mergeLocal(msgs []protocol.Message, local []store.Outbox) []protocol.Message {
+	if len(local) == 0 {
+		return msgs
+	}
+	out := make([]protocol.Message, 0, len(msgs)+len(local))
+	i := 0
+	for _, o := range local {
+		for i < len(msgs) && msgs[i].CreateTimeMs <= o.CreatedAt {
+			out = append(out, msgs[i])
+			i++
+		}
+		out = append(out, listedLocalMessage(o))
+	}
+	return append(out, msgs[i:]...)
+}
+
+// CodeCancelled is the error code of a send the owner cancelled before it went out (agentsrc.delete_message).
+const CodeCancelled = "CANCELLED"
+
+// listedLocalMessage is a send as agentsrc.messages lists it. A failed one carries, besides local.status "failed",
+// a second text block that says so: an app that does not read local.status yet (or a hub that drops local.error)
+// still shows it as not sent rather than as a message waiting for its answer.
+func listedLocalMessage(o store.Outbox) protocol.Message {
+	m := localMessage(o)
+	if o.Status == protocol.LocalFailed {
+		m.Blocks = append(m.Blocks, protocol.Block{Type: "text", Kind: SendFailedNoticeKind, Text: SendFailedNotice(o.LastError)})
+	}
+	return m
+}
+
+// SendFailedNoticeKind is the Kind of the block listedLocalMessage adds to a failed send.
+const SendFailedNoticeKind = "send_failed"
+
+// SendFailedNotice is the words of a failed send's notice block.
+func SendFailedNotice(code string) string {
+	why := failedSendWhy(code)
+	if why != "" {
+		why = "（" + why + "）"
+	}
+	return "⚠️ 发送失败：这条消息没有发出去，对方没有收到" + why + "。可以重新发送，或删除这条。"
+}
+
+// failedSendWhy is a failed send's error code in a few words, with the code itself.
+func failedSendWhy(code string) string {
+	words := map[string]string{
+		provider.CodeNotFound:      "当时找不到这个会话",
+		"NOT_PAIRED":               "账号没有连接",
+		provider.CodeAuthFailed:    "账号登录失效",
+		provider.CodeHumanCheck:    "网站要求人工验证",
+		provider.CodeRateLimited:   "发送太频繁或额度用完",
+		provider.CodeUpstreamError: "对方服务出错",
+		provider.CodeBrowserBusy:   "浏览器正忙",
+		"HISTORY_UNAVAILABLE":      "读不到会话历史",
+		CodeUnconfirmedSettled:     "发出后一直没能确认送达，会话里也没有它",
+	}[code]
+	switch {
+	case code == "":
+		return ""
+	case words == "":
+		return "错误码 " + code
+	default:
+		return words + "，错误码 " + code
+	}
 }
 
 func nonNil(b []protocol.Block) []protocol.Block {
@@ -315,6 +552,10 @@ func (s *Space) Send(ctx context.Context, p protocol.SendParams) (protocol.Messa
 	case len(utf16.Encode([]rune(text))) > protocol.MaxText:
 		return protocol.Message{}, badInput(fmt.Sprintf("text is longer than %d characters", protocol.MaxText))
 	}
+	explicitModel, err := ValidateModelName(p.Model)
+	if err != nil {
+		return protocol.Message{}, err
+	}
 	sess, err := s.requireSession(ctx, p.SessionKey)
 	if err != nil {
 		return protocol.Message{}, err
@@ -330,6 +571,30 @@ func (s *Space) Send(ctx context.Context, p protocol.SendParams) (protocol.Messa
 		return protocol.Message{}, protocol.Conflict("the account is paused").Because(protocol.ReasonAccountPaused)
 	}
 	now := s.now()
+	// Check idempotency before the model-capability and quota guards so retrying an already-enqueued client_id returns
+	// the existing row (or CLIENT_ID_IN_USE) even if provider settings or allowance changed since then.
+	if existing, ok, err := s.store.Outbox(ctx, p.ClientID); err != nil {
+		return protocol.Message{}, err
+	} else if ok {
+		if existing.SessionKey != sess.SessionKey {
+			return protocol.Message{}, protocol.Conflict("client_id is in use in another session").Because(protocol.ReasonClientIDInUse)
+		}
+		return localMessage(existing), nil
+	}
+	effectiveModel := explicitModel
+	if effectiveModel == "" {
+		effectiveModel = s.AccountDefaultModel(ctx, sess.AccountID)
+	}
+	if effectiveModel != "" {
+		adapter, ok := s.club.opts.Registry.Get(sess.Provider)
+		if !ok || !provider.SupportsModels(adapter) {
+			return protocol.Message{}, protocol.Unsupported("this provider does not support selecting a model").
+				Because(provider.CodeModelUnavailable)
+		}
+	}
+	if q := s.quotaView(acct, now); quotaBlocksSend(q, now) {
+		return protocol.Message{}, protocol.Conflict(exhaustedSendMessage(acct, q, now)).Because(protocol.ReasonQuotaExhausted)
+	}
 	row, inserted, err := s.store.EnqueueOutbox(ctx, store.Outbox{ClientID: p.ClientID, SessionKey: sess.SessionKey,
 		AccountID: sess.AccountID, Text: text, CreatedAt: now})
 	if err != nil {
@@ -344,7 +609,8 @@ func (s *Space) Send(ctx context.Context, p protocol.SendParams) (protocol.Messa
 	if err := s.store.MarkRead(ctx, sess.SessionKey, now); err != nil {
 		return protocol.Message{}, err
 	}
-	settled := s.dispatch(ctx, row, sess)
+	s.noteEnsembleRead(ctx, sess, now)
+	settled := s.dispatchWithModel(ctx, row, sess, effectiveModel)
 	s.notify([]string{sess.SessionKey})
 	adapter, _ := s.club.opts.Registry.Get(sess.Provider)
 	switch settled.Status {
@@ -360,12 +626,16 @@ func (s *Space) Send(ctx context.Context, p protocol.SendParams) (protocol.Messa
 }
 
 func wantsHistory(a provider.Adapter) bool {
-	h, ok := a.(provider.HistoryWanter)
+	h, ok := provider.As[provider.HistoryWanter](a, provider.CapHistory)
 	return ok && h.WantsHistory()
 }
 
 // dispatch claims a pending row and hands it to the provider once.
 func (s *Space) dispatch(ctx context.Context, row store.Outbox, sess store.Session) store.Outbox {
+	return s.dispatchWithModel(ctx, row, sess, "")
+}
+
+func (s *Space) dispatchWithModel(ctx context.Context, row store.Outbox, sess store.Session, model string) store.Outbox {
 	// The send outlives a caller that hangs up: its outcome must still be recorded.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
 	defer cancel()
@@ -376,7 +646,7 @@ func (s *Space) dispatch(ctx context.Context, row store.Outbox, sess store.Sessi
 		}
 		return row
 	}
-	status, code := s.attempt(ctx, claimed, sess)
+	status, code := s.attempt(ctx, claimed, sess, model)
 	if err := s.store.SettleOutbox(ctx, claimed.ClientID, status, code, s.now()); err != nil {
 		s.log().Warn("settle outbox failed", "space", s.name, "err", err)
 	}
@@ -385,7 +655,7 @@ func (s *Space) dispatch(ctx context.Context, row store.Outbox, sess store.Sessi
 }
 
 // attempt is one send at the provider: sent, unconfirmed or failed, and an error code.
-func (s *Space) attempt(ctx context.Context, row store.Outbox, sess store.Session) (string, string) {
+func (s *Space) attempt(ctx context.Context, row store.Outbox, sess store.Session, model string) (string, string) {
 	adapter, ok := s.club.opts.Registry.Get(sess.Provider)
 	cred, found, err := s.vault.Get(ctx, sess.AccountID)
 	if !ok || err != nil || !found {
@@ -397,13 +667,25 @@ func (s *Space) attempt(ctx context.Context, row store.Outbox, sess store.Sessio
 			return protocol.LocalFailed, "HISTORY_UNAVAILABLE"
 		}
 	}
+	if model == "" && provider.SupportsModels(adapter) {
+		model = s.AccountDefaultModel(ctx, sess.AccountID)
+	}
 	ref := provider.SessionRef{ExternalID: sess.ExternalID, Ref: sess.Ref}
-	msg := provider.Outgoing{ClientID: row.ClientID, Text: row.Text}
-	res, err := adapter.Send(ctx, cred, ref, msg, sc)
+	msg := provider.Outgoing{ClientID: row.ClientID, Text: row.Text, Model: model}
+	var res provider.SendResult
+	err = s.withBrowserOp(ctx, adapter, cred, sess.AccountID, true, func() error {
+		var serr error
+		res, serr = adapter.Send(ctx, cred, ref, msg, sc)
+		return serr
+	})
 	if provider.CodeOf(err) == provider.CodeAuthFailed {
 		// A refused credential never reached the agent: one retry with a fresh one, same client id.
 		if fresh := s.refresh(ctx, sess.AccountID, adapter, cred); fresh != "" {
-			res, err = adapter.Send(ctx, fresh, ref, msg, sc)
+			err = s.withBrowserOp(ctx, adapter, fresh, sess.AccountID, true, func() error {
+				var serr error
+				res, serr = adapter.Send(ctx, fresh, ref, msg, sc)
+				return serr
+			})
 		}
 	}
 	s.observe(sess.AccountID, err)
@@ -412,13 +694,25 @@ func (s *Space) attempt(ctx context.Context, row store.Outbox, sess store.Sessio
 			return protocol.LocalUnconfirmed, "SEND_UNCONFIRMED"
 		}
 		code := provider.CodeOf(err)
-		if code == provider.CodeAuthFailed {
+		if code == provider.CodeAuthFailed || code == provider.CodeHumanCheck {
 			st := protocol.AccountError
 			_ = s.store.UpdateAccount(ctx, sess.AccountID, store.AccountPatch{Status: &st, PreservePaused: true, LastError: &code}, s.now())
 		}
 		return protocol.LocalFailed, code
 	}
 	s.noteQuota(sess.AccountID, res.Quota)
+	if usedModel := sanitizeModelText(res.Model, maxModelName); usedModel != "" {
+		s.noteCurrentModel(ctx, sess.AccountID, usedModel)
+		if cur, ok, err := s.store.Session(ctx, sess.SessionKey); err == nil && ok && cur.Ref["model"] != usedModel {
+			ref := make(map[string]string, len(cur.Ref)+1)
+			for k, v := range cur.Ref {
+				ref[k] = v
+			}
+			ref["model"] = usedModel
+			cur.Ref = ref
+			_, _ = s.store.UpsertSessions(ctx, []store.Session{cur}, s.now())
+		}
+	}
 	switch res.Status {
 	case provider.Sent:
 		if len(res.Messages) > 0 {
@@ -443,7 +737,7 @@ func cmpOr(a, b string) string {
 // refresh swaps a refused credential once, shared by every caller that hit it: when another caller already stored
 // a fresh one that is answered; a refused refresh answers "".
 func (s *Space) refresh(ctx context.Context, accountID string, adapter provider.Adapter, used string) string {
-	r, ok := adapter.(provider.CredentialRefresher)
+	r, ok := provider.As[provider.CredentialRefresher](adapter, provider.CapCredentialRefresh)
 	if !ok {
 		return ""
 	}
@@ -490,20 +784,16 @@ func (s *Space) history(ctx context.Context, key string) ([]provider.Turn, error
 
 // storeMessages are a provider's messages as stored; one without a time takes fallbackMs (the session's activity
 // time), else the store keeps its first-seen time.
-func storeMessages(key string, in []provider.RemoteMessage, fallbackMs int64) []store.Message {
+// storeMessages are a page's messages for the store. A message without a time of its own is recorded, the first time
+// the store sees it, at firstSeenMs (the session's activity as its list gave it; 0: the time of the write), and keeps
+// that time afterwards: the estimate is never written over a time already recorded.
+func storeMessages(key string, in []provider.RemoteMessage, firstSeenMs int64) []store.Message {
 	out := make([]store.Message, len(in))
 	for i, m := range in {
 		out[i] = store.Message{SessionKey: key, ExternalID: m.ExternalID, Role: m.Role, Blocks: m.Blocks,
-			CreateTimeMs: cmpOrInt(m.CreateTimeMs, fallbackMs), Position: m.Position}
+			CreateTimeMs: m.CreateTimeMs, Position: m.Position, FirstSeenMs: firstSeenMs}
 	}
 	return out
-}
-
-func cmpOrInt(a, b int64) int64 {
-	if a != 0 {
-		return a
-	}
-	return b
 }
 
 // followUp reads the session again at the follow-up delays, to pick up the agent's answer.
@@ -518,7 +808,7 @@ func (s *Space) followUp(sess store.Session) {
 // goes idle after a change, after the watch limit, or when the club closes; the follow-ups stay as the fallback.
 func (s *Space) watchReply(sess store.Session) {
 	adapter, _ := s.club.opts.Registry.Get(sess.Provider)
-	w, ok := adapter.(provider.Watcher)
+	w, ok := provider.As[provider.Watcher](adapter, provider.CapWatch)
 	if !ok || s.club.opts.WatchLimit < 0 {
 		return
 	}
@@ -564,7 +854,7 @@ func (s *Space) watchReply(sess store.Session) {
 // again.
 func (s *Space) confirmLater(row store.Outbox, sess store.Session) {
 	adapter, _ := s.club.opts.Registry.Get(sess.Provider)
-	if _, ok := adapter.(provider.SendConfirmer); !ok {
+	if _, ok := provider.As[provider.SendConfirmer](adapter, provider.CapConfirmSend); !ok {
 		return
 	}
 	for _, d := range s.club.opts.FollowUps {
@@ -578,7 +868,7 @@ func (s *Space) confirm(ctx context.Context, clientID string, sess store.Session
 		return
 	}
 	adapter, _ := s.club.opts.Registry.Get(sess.Provider)
-	c, isConfirmer := adapter.(provider.SendConfirmer)
+	c, isConfirmer := provider.As[provider.SendConfirmer](adapter, provider.CapConfirmSend)
 	cred, found, err := s.vault.Get(ctx, sess.AccountID)
 	if !isConfirmer || err != nil || !found {
 		return
@@ -598,6 +888,10 @@ func (s *Space) confirm(ctx context.Context, clientID string, sess store.Session
 	}
 	if changed, _ := s.store.ConfirmOutbox(ctx, clientID, status, code, s.now()); changed {
 		s.notify([]string{sess.SessionKey})
+		if status == protocol.LocalFailed {
+			row.Status, row.LastError = status, code
+			s.sendFailed(row)
+		}
 		if status == protocol.LocalSent {
 			s.sync(ctx, sess.AccountID, sess.SessionKey)
 		}
@@ -624,7 +918,9 @@ func (s *Space) recover(ctx context.Context) error {
 	}
 	for _, row := range pending {
 		if sess, ok, _ := s.store.Session(ctx, row.SessionKey); ok {
-			s.dispatch(ctx, row, sess)
+			if settled := s.dispatch(ctx, row, sess); settled.Status == protocol.LocalFailed {
+				s.sendFailed(settled)
+			}
 			keys = append(keys, row.SessionKey)
 		}
 	}
@@ -634,10 +930,20 @@ func (s *Space) recover(ctx context.Context) error {
 	return nil
 }
 
+// sendFailed tells Options.SendFailed of row, a send that failed with nobody waiting for its answer.
+func (s *Space) sendFailed(row store.Outbox) {
+	s.log().Warn("send failed after its answer", "space", s.name, "session", row.SessionKey, "code", row.LastError)
+	if f := s.club.sendFailed.Load(); f != nil {
+		(*f)(s.name, row)
+	}
+}
+
 // Recover reruns outbox recovery (what opening a space does after a restart).
 func (s *Space) Recover(ctx context.Context) error { return s.recover(ctx) }
 
-// DeleteMessage is agentsrc.delete_message: it cancels a send that has not gone out yet.
+// DeleteMessage is agentsrc.delete_message: it cancels a send that has not gone out yet, and removes one that failed
+// (what club.outbox.dismiss does), so the app's Delete on a failed message takes it out of the chat. A send already
+// cancelled, sent or still unconfirmed is refused.
 func (s *Space) DeleteMessage(ctx context.Context, p protocol.DeleteMessageParams) error {
 	if p.ClientID == "" {
 		return badInput("client_id is required")
@@ -649,6 +955,15 @@ func (s *Space) DeleteMessage(ctx context.Context, p protocol.DeleteMessageParam
 	ok, err := s.store.CancelOutbox(ctx, p.ClientID, sess.SessionKey, s.now())
 	if err != nil {
 		return err
+	}
+	if !ok {
+		if row, found, err := s.store.Outbox(ctx, p.ClientID); err != nil {
+			return err
+		} else if found && row.SessionKey == sess.SessionKey && row.Status == protocol.LocalFailed && row.LastError != CodeCancelled {
+			if ok, err = s.store.DismissOutbox(ctx, p.ClientID, sess.SessionKey); err != nil {
+				return err
+			}
+		}
 	}
 	if !ok {
 		return protocol.Conflict("no pending send with that client_id").Because(protocol.ReasonNotPending)
@@ -683,9 +998,11 @@ func (s *Space) MarkRead(ctx context.Context, p protocol.MarkReadParams) error {
 	if err != nil {
 		return err
 	}
-	if err := s.store.MarkRead(ctx, sess.SessionKey, s.now()); err != nil {
+	now := s.now()
+	if err := s.store.MarkRead(ctx, sess.SessionKey, now); err != nil {
 		return err
 	}
+	s.noteEnsembleRead(ctx, sess, now)
 	s.notify([]string{sess.SessionKey})
 	return nil
 }
@@ -721,7 +1038,13 @@ func (s *Space) adapter(name string) (provider.Adapter, error) {
 func verifyError(err error) error {
 	if provider.IsRefusal(err) {
 		code := provider.CodeOf(err)
+		if code == provider.CodeHumanCheck {
+			return protocol.Invalid("the site asks for a human verification before it lets the browser in: " + code).Because(code)
+		}
 		return protocol.Invalid("the provider refused the credential: " + code).Because(code)
+	}
+	if code := provider.CodeOf(err); code == provider.CodeBrowserBusy {
+		return protocol.Failure(code, "browser is busy or timed out").Because(code)
 	}
 	return protocol.Failure("SYNC_FAILED", "verify failed")
 }
@@ -731,6 +1054,85 @@ func checkCredential(cred string) error {
 		return badInput("credential must be 8 to 8192 characters")
 	}
 	return nil
+}
+
+// pairingAliaser is an adapter that names an account better than Verify's own answer does, with requests Verify
+// leaves out (an import verifies with one request per account): Grok Bot's only bot.
+type pairingAliaser interface {
+	PairingAlias(ctx context.Context, credential string) string
+}
+
+// aliasOf is who a verified account is, without its brand: the adapter's pairing alias, else Verify's, else the
+// alias in Verify's older whole name; "" when that is only the brand's or site's own words.
+func aliasOf(ctx context.Context, prov string, adapter provider.Adapter, cred string, remote provider.RemoteAccount) string {
+	alias := remote.Alias
+	if alias == "" && remote.DisplayName != "" {
+		alias, _ = names.Split(prov, remote.DisplayName, names.SourceLegacy)
+	}
+	if n, ok := adapter.(pairingAliaser); ok {
+		alias = cmp.Or(strings.TrimSpace(n.PairingAlias(ctx, cred)), alias)
+	}
+	return names.Alias(prov, alias)
+}
+
+// ownerName is the account's name when the owner chose it (names.Split), else "".
+func ownerName(a store.Account) string {
+	if name, owner := names.Split(a.Provider, a.DisplayName, a.NameSource); owner {
+		return name
+	}
+	return ""
+}
+
+func nameSource(ownerName string) string {
+	if ownerName != "" {
+		return names.SourceOwner
+	}
+	return names.SourceAuto
+}
+
+// settleName works out, once, who named an account stored before club kept that (names.SourceLegacy), after a sync
+// that succeeded: the owner's name is kept exactly and marked theirs; a bare brand, raw id or tab title an early
+// version saved is replaced by the brand and the alias Verify reads now; a "<Brand> · x" is club's (and rewritten in
+// today's form) only while x is the alias Verify reports, else the owner's. A failed Verify leaves it for the next
+// sync.
+func (s *Space) settleName(ctx context.Context, id string, high bool) {
+	a, ok, err := s.store.Account(ctx, id)
+	if err != nil || !ok || a.NameSource != names.SourceLegacy || a.Status != protocol.AccountActive || a.LastError != "" {
+		return
+	}
+	var patch store.AccountPatch
+	if names.OwnerChose(a.Provider, a.DisplayName) {
+		owner := names.SourceOwner
+		patch.NameSource = &owner
+	} else {
+		adapter, ok := s.club.opts.Registry.Get(a.Provider)
+		cred, found, err := s.vault.Get(ctx, id)
+		if !ok || err != nil || !found {
+			return
+		}
+		var remote provider.RemoteAccount
+		err = s.withBrowserOp(ctx, adapter, cred, id, high, func() error {
+			var verr error
+			remote, verr = adapter.Verify(ctx, cred)
+			return verr
+		})
+		if err != nil {
+			return
+		}
+		alias := aliasOf(ctx, a.Provider, adapter, cred, remote)
+		if x, ok := names.LegacyAlias(a.Provider, a.DisplayName); ok && x != alias && !strings.EqualFold(names.Short(a.Provider, x), alias) {
+			// "<Brand> · x" with an x the provider does not report: the owner edited it. Kept exactly.
+			owner := names.SourceOwner
+			patch.NameSource = &owner
+		} else {
+			stored, auto := names.Stored(a.Provider, alias), names.SourceAuto
+			patch.DisplayName, patch.NameSource = &stored, &auto
+		}
+	}
+	// Only onto the row as it was read: a rename (or another settle) while Verify ran wins.
+	if ok, err := s.store.UpdateAccountIf(ctx, id, store.AccountMatch{DisplayName: a.DisplayName, NameSource: names.SourceLegacy}, patch, s.now()); err == nil && ok {
+		s.notify(nil)
+	}
 }
 
 // AddAccount pairs an account: the provider checks the credential, which then goes into the vault and never comes
@@ -752,36 +1154,88 @@ func (s *Space) AddAccount(ctx context.Context, p protocol.AddAccountParams) (pr
 	if err != nil {
 		return protocol.Account{}, err
 	}
-	remote, err := adapter.Verify(ctx, cred)
+	var remote provider.RemoteAccount
+	err = s.withBrowserOp(ctx, adapter, cred, "add", true, func() error {
+		var verr error
+		remote, verr = adapter.Verify(ctx, cred)
+		return verr
+	})
 	s.observe("", err)
 	if err != nil {
 		return protocol.Account{}, verifyError(err)
 	}
+	alias := ""
+	if name == "" {
+		alias = aliasOf(ctx, p.Provider, adapter, cred, remote)
+	}
+	s.addMu.Lock()
 	existing, err := s.store.ListAccounts(ctx)
 	if err != nil {
+		s.addMu.Unlock()
 		return protocol.Account{}, err
 	}
 	for _, a := range existing {
 		if a.Provider == p.Provider && remote.ExternalAccountID != "" && a.ExternalAccountID == remote.ExternalAccountID {
+			s.addMu.Unlock()
 			return protocol.Account{}, protocol.Conflict("this account is already paired as " + a.AccountID).
 				Because(protocol.ReasonAlreadyPaired)
 		}
 	}
 	id := NewAccountID()
 	if err := s.vault.Put(ctx, id, cred); err != nil {
+		s.addMu.Unlock()
 		return protocol.Account{}, err
 	}
 	now := s.now()
-	if err := s.store.InsertAccount(ctx, store.Account{AccountID: id, Provider: p.Provider, DisplayName: cmpOr(name, remote.DisplayName),
-		ExternalAccountID: remote.ExternalAccountID, Status: protocol.AccountActive,
+	if err := s.store.InsertAccount(ctx, store.Account{AccountID: id, Provider: p.Provider, DisplayName: cmpOr(name, names.Stored(p.Provider, alias)),
+		NameSource: nameSource(name), ExternalAccountID: remote.ExternalAccountID, Status: protocol.AccountActive,
 		AssistantControl: string(DefaultControl), CreatedAt: now, UpdatedAt: now}); err != nil {
 		_ = s.vault.Delete(ctx, id)
+		s.addMu.Unlock()
 		return protocol.Account{}, err
 	}
+	s.addMu.Unlock()
 	s.noteQuota(id, remote.Quota)
-	s.sync(ctx, id, "")
+	if p.AsyncSync {
+		s.enqueueAsyncSync(id)
+	} else {
+		_, _ = s.syncAccount(ctx, id, "", false, true)
+	}
 	s.notify(nil)
-	return s.Account(ctx, id)
+	// Read back the newly persisted account using a fresh short timeout so an expired caller ctx after InsertAccount
+	// (e.g. a slow synchronous initial sync) never returns a false pairing failure when the account is already saved.
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	return s.Account(readCtx, id)
+}
+
+// enqueueAsyncSync queues an account's initial background sync and drains queued accounts sequentially (one at a time
+// per space, plus per-machine browser staggering in browserGates) after AsyncInitialSyncDelay so multi-account batch
+// pairing never launches a concurrent sync storm.
+func (s *Space) enqueueAsyncSync(id string) {
+	s.asyncSyncMu.Lock()
+	s.asyncSyncQueue = append(s.asyncSyncQueue, id)
+	if s.asyncSyncBusy {
+		s.asyncSyncMu.Unlock()
+		return
+	}
+	s.asyncSyncBusy = true
+	s.asyncSyncMu.Unlock()
+	s.club.after(s.club.asyncInitialSyncDelay(), func() {
+		for {
+			s.asyncSyncMu.Lock()
+			if len(s.asyncSyncQueue) == 0 || s.club.ctx.Err() != nil {
+				s.asyncSyncQueue = nil
+				s.asyncSyncBusy = false
+				s.asyncSyncMu.Unlock()
+				return
+			}
+			nextID := s.asyncSyncQueue[0]
+			s.asyncSyncQueue = s.asyncSyncQueue[1:]
+			s.asyncSyncMu.Unlock()
+			s.sync(s.club.ctx, nextID, "")
+		}
+	})
 }
 
 // Account is one account's view.
@@ -805,19 +1259,57 @@ func (s *Space) AssistantControl(ctx context.Context, id string) (Control, error
 // RemoveAccount unpairs an account: its credential is deleted; with deleteData its sessions and messages too,
 // otherwise they are kept, unlisted.
 func (s *Space) RemoveAccount(ctx context.Context, p protocol.RemoveAccountParams) error {
-	if _, err := s.requireAccount(ctx, p.AccountID); err != nil {
+	acct, err := s.requireAccount(ctx, p.AccountID)
+	if err != nil {
 		return err
 	}
+	oldCred, _, _ := s.vault.Get(ctx, p.AccountID)
+	acctSessions, _ := s.store.AccountSessions(ctx, p.AccountID)
+	now := s.now()
+	_, _ = s.store.RevokeAccountFollowLeases(ctx, p.AccountID, "account_removed", now)
 	if err := s.vault.Delete(ctx, p.AccountID); err != nil {
 		return err
 	}
-	if err := s.store.RemoveAccount(ctx, p.AccountID, p.DeleteData, s.now()); err != nil {
+	if err := s.store.RemoveAccount(ctx, p.AccountID, p.DeleteData, now); err != nil {
 		return err
 	}
+	if oldCred != "" && s.club != nil && s.club.opts.Registry != nil {
+		if adapter, ok := s.club.opts.Registry.Get(acct.Provider); ok {
+			if fg, ok := provider.As[provider.CredentialForgetter](adapter, provider.CapCredentialForget); ok {
+				fg.ForgetCredential(oldCred)
+			}
+		}
+	}
 	_ = s.setAssistantBackend(ctx, p.AccountID, false)
+	_ = s.SetInboxAccount(ctx, p.AccountID, true) // forget the switch: an account id is never reused
+	_ = s.clearSSHTarget(ctx, p.AccountID)
+	s.clearAccountModels(ctx, p.AccountID)
+	var cancels []context.CancelFunc
 	s.mu.Lock()
 	delete(s.quota, p.AccountID)
+	delete(s.quotaCheckedAt, p.AccountID)
+	delete(s.burstWrites, p.AccountID)
+	for _, sess := range acctSessions {
+		delete(s.fetchedAt, sess.SessionKey)
+		delete(s.readAt, sess.SessionKey)
+		delete(s.live, sess.SessionKey)
+		if cancel, ok := s.watching[sess.SessionKey]; ok {
+			cancels = append(cancels, cancel)
+			delete(s.watching, sess.SessionKey)
+		}
+	}
 	s.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	s.RecordAudit(AuditEntry{
+		TimeMs:    now,
+		AccountID: p.AccountID,
+		Tool:      protocol.MethodClubAccountsRemove,
+		Operation: OpManage,
+		Verdict:   Allow,
+		Reason:    "account_removed",
+	})
 	s.notify(nil)
 	return nil
 }
