@@ -8,12 +8,13 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/personal-agent-club/internal/protocol"
-	"github.com/nwverse/personal-agent-club/internal/provider"
-	"github.com/nwverse/personal-agent-club/internal/store"
-	"github.com/nwverse/personal-agent-club/internal/vault"
+	"github.com/nwverse/ensemble/internal/protocol"
+	"github.com/nwverse/ensemble/internal/provider"
+	"github.com/nwverse/ensemble/internal/store"
+	"github.com/nwverse/ensemble/internal/vault"
 )
 
 // DefaultFollowUps are when a sent message's session is synced again, and an unconfirmed send asked about.
@@ -42,6 +43,13 @@ type Options struct {
 	// WatchLimit is how long a provider's push stays open after a send; 0 is DefaultWatchLimit, negative turns
 	// watching off.
 	WatchLimit time.Duration
+	// BrowserSyncStagger is the minimum quiet gap between background syncs of different browser-backed accounts
+	// sharing the same computer's browser; 0 uses DefaultBrowserSyncStagger, negative turns staggering off
+	// (per-machine browser serialization still applies).
+	BrowserSyncStagger time.Duration
+	// AsyncInitialSyncDelay is the quiet delay before asynchronous post-pairing background syncs start; 0 uses
+	// DefaultAsyncInitialSyncDelay, negative starts immediately.
+	AsyncInitialSyncDelay time.Duration
 	// OnClose runs once, at the end of the first Close, when nothing the club runs is left: a shell releases there
 	// what OpenSpace opened (a data directory). A later or concurrent Close returns after it.
 	OnClose func()
@@ -58,10 +66,15 @@ const DefaultPollInterval = 60 * time.Second
 
 // Club is one club: its spaces and their events.
 type Club struct {
-	opts   Options
-	events broker
-	ctx    context.Context
-	stop   context.CancelFunc
+	opts         Options
+	events       broker
+	browserGates *browserGates
+	ctx          context.Context
+	stop         context.CancelFunc
+	// unreadSync is the UnreadSync in force (SetUnreadSync), "" for the default.
+	unreadSync atomic.Value
+	// sendFailed is SetSendFailed's function, nil for none.
+	sendFailed atomic.Pointer[func(space string, row store.Outbox)]
 
 	mu      sync.Mutex
 	spaces  map[string]*Space
@@ -91,8 +104,31 @@ func New(opts Options) *Club {
 	if opts.WatchLimit == 0 {
 		opts.WatchLimit = DefaultWatchLimit
 	}
+	stagger := opts.BrowserSyncStagger
+	if stagger == 0 {
+		stagger = DefaultBrowserSyncStagger
+	} else if stagger < 0 {
+		stagger = 0
+	}
+	if opts.AsyncInitialSyncDelay == 0 {
+		opts.AsyncInitialSyncDelay = DefaultAsyncInitialSyncDelay
+	}
 	ctx, stop := context.WithCancel(context.Background())
-	return &Club{opts: opts, ctx: ctx, stop: stop, spaces: map[string]*Space{}, timers: map[*time.Timer]struct{}{}}
+	return &Club{
+		opts:         opts,
+		browserGates: newBrowserGates(stagger, nil),
+		ctx:          ctx,
+		stop:         stop,
+		spaces:       map[string]*Space{},
+		timers:       map[*time.Timer]struct{}{},
+	}
+}
+
+func (c *Club) asyncInitialSyncDelay() time.Duration {
+	if c.opts.AsyncInitialSyncDelay < 0 {
+		return 0
+	}
+	return c.opts.AsyncInitialSyncDelay
 }
 
 // Registry is the club's providers.
@@ -100,10 +136,13 @@ func (c *Club) Registry() *provider.Registry { return c.opts.Registry }
 
 func (c *Club) now() int64 { return c.opts.Now().UnixMilli() }
 
+// Now is the club's clock (Options.Now), for what is written relative to it ("3 minutes ago").
+func (c *Club) Now() time.Time { return c.opts.Now() }
+
 // Info is club.info's answer.
 func (c *Club) Info() protocol.ClubInfo {
 	return protocol.ClubInfo{Version: c.opts.Version, ProtocolVersion: protocol.Version,
-		Providers: c.opts.Registry.List(), Browser: false}
+		Providers: c.opts.Registry.List(), Browser: c.opts.Registry.HasBrowser()}
 }
 
 // Space opens a space (once; later calls get the same one). Opening recovers its outbox: sends claimed before a
@@ -182,7 +221,10 @@ func (c *Club) after(d time.Duration, f func()) {
 	c.timers[t] = struct{}{}
 }
 
-// Close stops polling, follow-ups and watches, waits for those running, then runs Options.OnClose.
+// Close stops polling, follow-ups and watches, waits for those running, then runs Options.OnClose and closes the
+// registry's providers that hold something open (an out-of-process plugin's program), so a plugin stops with the club.
+// Closing a built-in provider is a no-op, so clubs that share a registry are unaffected; the registry is closed once,
+// however often Close is called, and a plugin closed this way would only start its program again if it were called.
 func (c *Club) Close() {
 	c.stop()
 	c.mu.Lock()
@@ -199,5 +241,20 @@ func (c *Club) Close() {
 		if c.opts.OnClose != nil {
 			c.opts.OnClose()
 		}
+		// The club is going away whatever a provider answers, so a provider that fails to close is only logged.
+		if err := c.opts.Registry.Close(); err != nil {
+			c.opts.Log.Warn("closing providers", "err", err)
+		}
 	})
+}
+
+// SetSendFailed sets who is told of a send that failed after its sender had its answer (a send recovered after a
+// restart, an unconfirmed send the provider or a later check found not delivered), which nobody else sees fail.
+// f must not block; nil tells nobody.
+func (c *Club) SetSendFailed(f func(space string, row store.Outbox)) {
+	if f == nil {
+		c.sendFailed.Store(nil)
+		return
+	}
+	c.sendFailed.Store(&f)
 }

@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/personal-agent-club/internal/protocol"
-	"github.com/nwverse/personal-agent-club/internal/provider"
-	"github.com/nwverse/personal-agent-club/internal/provider/providertest"
+	"github.com/nwverse/ensemble/internal/protocol"
+	"github.com/nwverse/ensemble/internal/provider"
+	"github.com/nwverse/ensemble/internal/provider/providertest"
 )
 
 const key = "fixture-key-not-real"
@@ -31,7 +31,7 @@ func TestListsMainTaskAndLiveSubtasksWithTheKeyHeaderOnly(t *testing.T) {
 	up := providertest.Serve(t, routes(t))
 	a := New(Options{Origin: up.URL})
 	acct, err := a.Verify(ctx, key)
-	if err != nil || !reflect.DeepEqual(acct, provider.RemoteAccount{ExternalAccountID: "manus", DisplayName: "Cue · 小助手"}) {
+	if err != nil || !reflect.DeepEqual(acct, provider.RemoteAccount{ExternalAccountID: "manus", Alias: "小助手"}) {
 		t.Fatalf("%+v %v", acct, err)
 	}
 	sessions, err := a.ListSessions(ctx, key)
@@ -188,5 +188,50 @@ func TestReadErrors(t *testing.T) {
 	up = providertest.Serve(t, func(providertest.Call) providertest.Answer { return providertest.Answer{Drop: true} })
 	if _, err := New(Options{Origin: up.URL}).Verify(ctx, key); provider.CodeOf(err) != "NETWORK_ERROR" {
 		t.Fatal(err)
+	}
+}
+
+// Remote MCP: the installed connectors, read with the key the account already has (GET /v2/connector.list, the
+// shape of open.manus.ai/docs/v2/connector.list); nothing is installed or changed.
+func TestRemoteMCPConnectorsListsInstalledConnectors(t *testing.T) {
+	up := providertest.Serve(t, func(c providertest.Call) providertest.Answer {
+		if c.Path != "/v2/connector.list" {
+			return providertest.Answer{Status: 404, Body: map[string]any{"ok": false}}
+		}
+		return providertest.Answer{Body: map[string]any{"ok": true, "data": []map[string]any{
+			{"id": "bbb0df76-66bd-4a24-ae4f-2aac4750d90b", "name": "GitHub", "type": "builtin", "category": "dev"},
+			{"id": "c-1", "name": "Sentry", "type": "mcp"},
+			{"id": "c-3", "name": "GitHub MCP", "type": "mcp"},
+			{"id": "c-2", "name": "", "type": "mcp"},
+		}}}
+	})
+	a := New(Options{Origin: up.URL})
+	if s := a.RemoteMCP(); !s.Usable() || s.Provider != Name {
+		t.Fatalf("support %+v", s)
+	}
+	inv, err := a.RemoteMCPConnectors(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !inv.Read || len(inv.Connectors) != 3 || inv.StateOf(provider.GitHubMCP()) != provider.MCPConnected ||
+		!inv.Connectors[1].Custom || inv.Connectors[0].Custom {
+		t.Fatalf("inv %+v", inv)
+	}
+	// Manus's own GitHub connector alone is not GitHub's remote MCP server.
+	inv.Connectors = inv.Connectors[:1]
+	if st := inv.StateOf(provider.GitHubMCP()); st != provider.MCPNotConfigured {
+		t.Fatalf("built-in GitHub connector passed for GitHub MCP: %s", st)
+	}
+	if st := inv.StateOf(provider.MCPServer{ID: provider.MCPCustom, Name: "Notion", URL: "https://mcp.notion.com/mcp"}); st != provider.MCPNotConfigured {
+		t.Fatalf("notion %s", st)
+	}
+	for _, c := range up.Calls() {
+		if c.Method != "GET" || c.Header.Get("x-manus-api-key") != key || c.Header.Get("authorization") != "" {
+			t.Fatalf("call %+v", c)
+		}
+	}
+	b, _ := json.Marshal(inv)
+	if strings.Contains(string(b), key) {
+		t.Fatal("the key is in the inventory")
 	}
 }

@@ -44,38 +44,49 @@ const EventUpdated = "agentsrc.updated"
 
 // club.* methods, full names.
 const (
-	MethodClubInfo                = "club.info"
-	MethodClubAccountsAdd         = "club.accounts.add"
-	MethodClubAccountsUpdate      = "club.accounts.update"
-	MethodClubAccountsRemove      = "club.accounts.remove"
-	MethodClubAccountsReplaceCred = "club.accounts.replace_credential"
-	MethodClubAccountsSync        = "club.accounts.sync"
-	MethodClubLive                = "club.live"
-	MethodClubSettingsGet         = "club.settings.get"
-	MethodClubSettingsSet         = "club.settings.set"
-	MethodClubSessionsStart       = "club.sessions.start"
-	MethodClubSessionsInterrupt   = "club.sessions.interrupt"
-	MethodClubImport              = "club.import"
-	MethodClubExport              = "club.export"
-	MethodClubLoginsGrokBotStart  = "club.logins.grok_bot.start"
-	MethodClubLoginsGrokBotPoll   = "club.logins.grok_bot.poll"
-	MethodClubLoginsGrokBotCancel = "club.logins.grok_bot.cancel"
-	MethodClubLoginsBrowserStart  = "club.logins.browser.start"
-	MethodClubLoginsBrowserFrame  = "club.logins.browser.frame"
-	MethodClubLoginsBrowserInput  = "club.logins.browser.input"
-	MethodClubLoginsBrowserFinish = "club.logins.browser.finish"
-	MethodClubLoginsBrowserCancel = "club.logins.browser.cancel"
-	MethodClubOutboxDismiss       = "club.outbox.dismiss"
+	MethodClubInfo                 = "club.info"
+	MethodClubAccountsAdd          = "club.accounts.add"
+	MethodClubAccountsUpdate       = "club.accounts.update"
+	MethodClubAccountsRemove       = "club.accounts.remove"
+	MethodClubAccountsReplaceCred  = "club.accounts.replace_credential"
+	MethodClubAccountsSync         = "club.accounts.sync"
+	MethodClubAccountsModels       = "club.accounts.models"
+	MethodClubLive                 = "club.live"
+	MethodClubSettingsGet          = "club.settings.get"
+	MethodClubSettingsSet          = "club.settings.set"
+	MethodClubSessionsStart        = "club.sessions.start"
+	MethodClubSessionsInterrupt    = "club.sessions.interrupt"
+	MethodClubImport               = "club.import"
+	MethodClubExport               = "club.export"
+	MethodClubLoginsGrokBotStart   = "club.logins.grok_bot.start"
+	MethodClubLoginsGrokBotPoll    = "club.logins.grok_bot.poll"
+	MethodClubLoginsGrokBotCancel  = "club.logins.grok_bot.cancel"
+	MethodClubLoginsBrowserStart   = "club.logins.browser.start"
+	MethodClubLoginsBrowserFrame   = "club.logins.browser.frame"
+	MethodClubLoginsBrowserInput   = "club.logins.browser.input"
+	MethodClubLoginsBrowserFinish  = "club.logins.browser.finish"
+	MethodClubLoginsBrowserCancel  = "club.logins.browser.cancel"
+	MethodClubOutboxDismiss        = "club.outbox.dismiss"
+	MethodClubAssistantSessionsSet = "club.assistant_sessions.set"
+	MethodClubLeasesList           = "club.leases.list"
+	MethodClubLeasesGrant          = "club.leases.grant"
+	MethodClubLeasesRevoke         = "club.leases.revoke"
+	MethodClubBrowserMachines      = "club.browser.machines"
+	MethodClubAccountsOpenBrowser  = "club.accounts.open_browser"
+	MethodClubActionsRead          = "club.actions.read"
+	MethodClubActionsResolve       = "club.actions.resolve"
 )
 
 // ClubMethods are the club.* methods this version answers.
 var ClubMethods = []string{MethodClubInfo, MethodClubAccountsAdd, MethodClubAccountsUpdate, MethodClubAccountsRemove,
-	MethodClubAccountsReplaceCred, MethodClubAccountsSync, MethodClubLive, MethodClubSettingsGet, MethodClubSettingsSet,
+	MethodClubAccountsReplaceCred, MethodClubAccountsSync, MethodClubAccountsModels, MethodClubLive, MethodClubSettingsGet, MethodClubSettingsSet,
 	MethodClubImport, MethodClubLoginsGrokBotStart, MethodClubLoginsGrokBotPoll, MethodClubLoginsGrokBotCancel,
-	MethodClubOutboxDismiss}
+	MethodClubOutboxDismiss, MethodClubAssistantSessionsSet, MethodClubLeasesList, MethodClubLeasesGrant, MethodClubLeasesRevoke,
+	MethodClubSessionsStart, MethodClubBrowserMachines, MethodClubAccountsOpenBrowser, MethodClubActionsRead,
+	MethodClubActionsResolve}
 
 // ClubStubMethods are the club.* methods the design names that this version answers with unsupported.
-var ClubStubMethods = []string{MethodClubSessionsStart, MethodClubSessionsInterrupt, MethodClubExport,
+var ClubStubMethods = []string{MethodClubSessionsInterrupt, MethodClubExport,
 	MethodClubLoginsBrowserStart, MethodClubLoginsBrowserFrame, MethodClubLoginsBrowserInput,
 	MethodClubLoginsBrowserFinish, MethodClubLoginsBrowserCancel}
 
@@ -155,6 +166,20 @@ const (
 	ReasonBrowserLoginLimit   = "BROWSER_LOGIN_LIMIT"        // 429; browser sign-ins, not in this version
 	// ReasonAlreadyPaired is club's own: the same remote account is already paired in this space (409).
 	ReasonAlreadyPaired = "ACCOUNT_ALREADY_PAIRED"
+	// ReasonQuotaExhausted is club's own: the account's allowance is known to be used up (409).
+	ReasonQuotaExhausted = "QUOTA_EXHAUSTED"
+	// ReasonSendUnconfirmed is club's own: a previous send in the session is still unconfirmed (409).
+	ReasonSendUnconfirmed = "SEND_UNCONFIRMED"
+	// ReasonRateLimited is club's own: a session hit the burst rate limit or upstream rate limit (409).
+	ReasonRateLimited = "RATE_LIMITED"
+	// ReasonLeaseNotFound is club's own: no such active follow lease (404).
+	ReasonLeaseNotFound = "LEASE_NOT_FOUND"
+	// ReasonNoPendingAction is club's own: the session currently has no pending in-page confirmation card (409).
+	ReasonNoPendingAction = "NO_PENDING_ACTION"
+	// ReasonFingerprintMismatch is club's own: the pending action card on the page changed before execution (409).
+	ReasonFingerprintMismatch = "FINGERPRINT_MISMATCH"
+	// ReasonUnsafeAction is club's own: the pending action does not pass the deterministic safe whitelist (409).
+	ReasonUnsafeAction = "UNSAFE_ACTION"
 )
 
 // CodeOf is err's protocol code, "" when it has none.
@@ -186,19 +211,53 @@ const (
 	AccountError  = "error"
 )
 
+// ModelOption is one selectable model reported for an account (club's own addition).
+type ModelOption struct {
+	ID          string `json:"id,omitempty"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Current     bool   `json:"current,omitempty"`
+	Disabled    bool   `json:"disabled,omitempty"`
+}
+
 // Account is a paired account. Quota is club's optional addition (§6.5 of the design).
 type Account struct {
-	AccountID         string `json:"accountId"`
-	Provider          string `json:"provider"`
-	DisplayName       string `json:"displayName,omitempty"`
+	AccountID   string `json:"accountId"`
+	Provider    string `json:"provider"`
+	DisplayName string `json:"displayName,omitempty"`
+	// DisplayNameEn is the same name with the service's English label, for English pages (club's own addition;
+	// DisplayName uses the Chinese one). Equal to DisplayName for a name the owner chose.
+	DisplayNameEn string `json:"displayNameEn,omitempty"`
+	// OwnerName is the name the owner gave the account, when they gave one (club's own addition); "" when club
+	// composed DisplayName.
+	OwnerName string `json:"ownerName,omitempty"`
+	// Email is the whole e-mail address a composed DisplayName shows only the part before @ of (club's own addition);
+	// "" otherwise.
+	Email             string `json:"email,omitempty"`
 	Status            string `json:"status,omitempty"`
 	ExternalAccountID string `json:"externalAccountId,omitempty"`
 	LastSyncedAt      int64  `json:"lastSyncedAt,omitempty"`
 	LastError         string `json:"lastError,omitempty"`
 	SessionCount      int    `json:"sessionCount"`
 	AssistantControl  string `json:"assistantControl,omitempty"`
-	ShowQuota         bool   `json:"showQuota,omitempty"`
-	Quota             *Quota `json:"quota,omitempty"`
+	AssistantBackend  bool   `json:"assistantBackend,omitempty"`
+	// InboxOff is true when the owner kept this account's chats out of Persona's Inbox (club's own addition).
+	InboxOff     bool          `json:"inboxOff,omitempty"`
+	ShowQuota    bool          `json:"showQuota,omitempty"`
+	QuotaDisplay string        `json:"quotaDisplay,omitempty"`
+	Quota        *Quota        `json:"quota,omitempty"`
+	Usage        *UsageSummary `json:"usage,omitempty"`
+	// AvatarURL is the account's own picture, when its service gave one (club's own addition; core.ownAvatar): an
+	// https image or a small image data URL, as a session's avatarUrl is.
+	AvatarURL string `json:"avatarUrl,omitempty"`
+	// DefaultModel is the model configured as default for this account (club's own addition); "" follows the page.
+	DefaultModel string `json:"defaultModel,omitempty"`
+	// CurrentModel is the model last seen selected on the service for this account (club's own addition).
+	CurrentModel string `json:"currentModel,omitempty"`
+	// AvailableModels are the models last discovered for this account (club's own addition).
+	AvailableModels []ModelOption `json:"availableModels,omitempty"`
+	// ModelsCheckedAt is when AvailableModels was last refreshed (Unix ms; club's own addition).
+	ModelsCheckedAt int64 `json:"modelsCheckedAt,omitempty"`
 }
 
 // Session kinds.
@@ -208,8 +267,16 @@ const (
 	KindTask = "task"
 )
 
+// Session run statuses (club's backward-compatible addition on Session, omitted when unknown).
+const (
+	SessionStatusRunning = "running"
+	SessionStatusWaiting = "waiting"
+	SessionStatusIdle    = "idle"
+)
+
 // Session is one conversation with an agent. AvatarURL is in the protocol; PreviewText, PreviewIsMine,
-// OnTopRankTimeMs and Quota are club's backward-compatible additions, ignored by hubs that do not know them.
+// OnTopRankTimeMs, Quota, Model, Status and PendingAction* are club's backward-compatible additions, ignored by hubs
+// that do not know them.
 type Session struct {
 	SessionKey       string `json:"sessionKey"`
 	AccountID        string `json:"accountId"`
@@ -219,12 +286,26 @@ type Session struct {
 	ParentSessionKey string `json:"parentSessionKey,omitempty"`
 	CanSend          bool   `json:"canSend"`
 	UnreadCount      int    `json:"unreadCount"`
-	RankTimeMs       int64  `json:"rankTimeMs"`
-	AvatarURL        string `json:"avatarUrl,omitempty"`
-	PreviewText      string `json:"previewText,omitempty"`
-	PreviewIsMine    bool   `json:"previewIsMine,omitempty"`
-	OnTopRankTimeMs  int64  `json:"onTopRankTimeMs,omitempty"`
-	Quota            *Quota `json:"quota,omitempty"`
+	// PlatformUnreadCount is the service's own unread count for the session (what its app shows), nil when the
+	// service keeps none or no list reported it yet; PlatformUnreadAtMs is since when it shows that (club's own
+	// additions). UnreadCount is Ensemble's own.
+	PlatformUnreadCount *int   `json:"platformUnreadCount,omitempty"`
+	PlatformUnreadAtMs  int64  `json:"platformUnreadAtMs,omitempty"`
+	RankTimeMs          int64  `json:"rankTimeMs"`
+	AvatarURL           string `json:"avatarUrl,omitempty"`
+	PreviewText         string `json:"previewText,omitempty"`
+	PreviewIsMine       bool   `json:"previewIsMine,omitempty"`
+	OnTopRankTimeMs     int64  `json:"onTopRankTimeMs,omitempty"`
+	Quota               *Quota `json:"quota,omitempty"`
+	// Model is the model last selected for this session when known (club's own addition).
+	Model string `json:"model,omitempty"`
+	// Status is the session's normalized run state when known: running, waiting (waiting for user confirmation/input),
+	// or idle (club's own addition).
+	Status string `json:"status,omitempty"`
+	// PendingActionSummary is a concise summary of a pending in-page confirmation card when known (club's own addition).
+	PendingActionSummary string `json:"pendingActionSummary,omitempty"`
+	// PendingActionFingerprint is the TOCTOU card fingerprint of the last seen pending card when known.
+	PendingActionFingerprint string `json:"pendingActionFingerprint,omitempty"`
 }
 
 // Block is one block of a message: text, tool-call {name,status,summary,input}, tool-result {name,text}, status
@@ -239,7 +320,11 @@ type Block struct {
 	Input   json.RawMessage `json:"input,omitempty"`
 	Kind    string          `json:"kind,omitempty"`
 	URL     string          `json:"url,omitempty"`
-	Raw     json.RawMessage `json:"-"`
+	// Truncated says the text is the beginning of a longer one the source could not read in full; FullChars is the
+	// whole text's length in UTF-16 code units when known.
+	Truncated bool            `json:"truncated,omitempty"`
+	FullChars int             `json:"full_chars,omitempty"`
+	Raw       json.RawMessage `json:"-"`
 }
 
 func (b *Block) UnmarshalJSON(data []byte) error {
@@ -359,6 +444,8 @@ type SendParams struct {
 	SessionKey   string `json:"session_key"`
 	ClientID     string `json:"client_id"`
 	Text         string `json:"text"`
+	// Model requests switching to a specific model before sending (club's own addition; empty uses account default / page current).
+	Model string `json:"model,omitempty"`
 }
 
 type DeleteMessageParams struct {
@@ -394,26 +481,65 @@ const (
 	QuotaKindCredits  = "credits"
 	QuotaKindWindow   = "window"
 
-	QuotaSourceProvider = "provider"
-	QuotaSourceGateway  = "gateway"
-	QuotaSourceResponse = "response"
+	QuotaSourceProvider  = "provider"
+	QuotaSourceGateway   = "gateway"
+	QuotaSourceResponse  = "response"
+	QuotaSourceEstimated = "estimated"
+
+	QuotaToneOK        = "ok"
+	QuotaToneLow       = "low"
+	QuotaToneExhausted = "exhausted"
+	QuotaToneStale     = "stale"
+
+	QuotaDisplayAuto = "auto"
+	QuotaDisplayOff  = "off"
 )
 
-// Quota is how much of an account's allowance is left. Optional everywhere; nothing in this version fills it.
-type Quota struct {
-	State     string   `json:"state"`
-	Remaining *float64 `json:"remaining,omitempty"`
-	Kind      string   `json:"kind,omitempty"`
-	Label     string   `json:"label,omitempty"`
-	ResetsAt  int64    `json:"resetsAt,omitempty"`
-	CheckedAt int64    `json:"checkedAt,omitempty"`
-	Source    string   `json:"source,omitempty"`
-	Stale     bool     `json:"stale"`
-	Show      bool     `json:"show"`
-	Details   []Quota  `json:"details,omitempty"`
+// UsageSummary is local send-count activity for an account (rolling 5-hour and 24-hour windows), used when a
+// service does not publish real-time remaining quota or alongside real readings.
+type UsageSummary struct {
+	Sent5h  int    `json:"sent5h"`
+	Sent24h int    `json:"sent24h"`
+	Source  string `json:"source,omitempty"`
 }
 
-// ClubInfo is club.info's answer.
+// QuotaBucket is one selectable quota reading for avatar battery/ring indicators (e.g. tokens vs requests, or
+// 5-hour vs weekly windows).
+type QuotaBucket struct {
+	ID        string   `json:"id"`
+	Kind      string   `json:"kind"`
+	Window    string   `json:"window,omitempty"`
+	Label     string   `json:"label,omitempty"`
+	Remaining *float64 `json:"remaining,omitempty"`
+	Percent   *int     `json:"percent,omitempty"`
+	Used      *float64 `json:"used,omitempty"`
+	Limit     *float64 `json:"limit,omitempty"`
+	State     string   `json:"state"`
+	Tone      string   `json:"tone,omitempty"`
+	ResetsAt  int64    `json:"resetsAt,omitempty"`
+}
+
+// Quota is how much of an account's allowance is left. Optional everywhere.
+type Quota struct {
+	State      string        `json:"state"`
+	Remaining  *float64      `json:"remaining,omitempty"`
+	Percent    *int          `json:"percent,omitempty"`
+	Tone       string        `json:"tone,omitempty"`
+	Kind       string        `json:"kind,omitempty"`
+	Label      string        `json:"label,omitempty"`
+	Selected   string        `json:"selected,omitempty"`
+	ResetsAt   int64         `json:"resetsAt,omitempty"`
+	CheckedAt  int64         `json:"checkedAt,omitempty"`
+	Source     string        `json:"source,omitempty"`
+	SourceNote string        `json:"sourceNote,omitempty"`
+	Stale      bool          `json:"stale"`
+	Show       bool          `json:"show"`
+	Details    []Quota       `json:"details,omitempty"`
+	Buckets    []QuotaBucket `json:"buckets,omitempty"`
+}
+
+// ClubInfo is club.info's answer. Browser says whether a browser-driven provider is registered (and so whether
+// club.browser.machines can list computers).
 type ClubInfo struct {
 	Version         string     `json:"version"`
 	ProtocolVersion int        `json:"protocolVersion"`
@@ -421,11 +547,61 @@ type ClubInfo struct {
 	Browser         bool       `json:"browser"`
 }
 
+// BrowserMachine is a computer whose browser can run browser-driven accounts (club.browser.machines): ego lite
+// through Persona, ego-browser on this computer, or Orca's built-in browser ("orca-browser"). A browser account's
+// credential names MachineID and Backend.
+type BrowserMachine struct {
+	MachineID string `json:"machine_id"`
+	Name      string `json:"name"`
+	Backend   string `json:"backend"`
+	Online    bool   `json:"online"`
+	Ready     bool   `json:"ready"`
+}
+
+// BrowserMachinesResult is club.browser.machines' answer.
+type BrowserMachinesResult struct {
+	Machines []BrowserMachine `json:"machines"`
+}
+
+// OpenBrowserParams are club.accounts.open_browser's: AccountID brings a paired account's tab to front (finishing a
+// sign-in, 2FA or a human check); without it, Provider and Credential (never stored) open the provider's sign-in
+// page in that browser before pairing.
+type OpenBrowserParams struct {
+	AccountID  string `json:"account_id,omitempty"`
+	Provider   string `json:"provider,omitempty"`
+	Credential string `json:"credential,omitempty"`
+}
+
+// OpenBrowserResult is club.accounts.open_browser's answer.
+type OpenBrowserResult struct {
+	Opened bool `json:"opened"`
+}
+
+// ResolveActionParams are club.actions.resolve's: Decision is "allow" or "deny"; CardFingerprint is the card
+// club.actions.read showed, re-checked against the live page right before the click.
+type ResolveActionParams struct {
+	SessionKey      string `json:"session_key"`
+	Decision        string `json:"decision"`
+	CardFingerprint string `json:"card_fingerprint"`
+}
+
+// ResolveActionResult is club.actions.resolve's answer.
+type ResolveActionResult struct {
+	Resolved           bool   `json:"resolved"`
+	Decision           string `json:"decision"`
+	CardFingerprint    string `json:"cardFingerprint"`
+	CurrentFingerprint string `json:"currentFingerprint,omitempty"`
+	Settled            bool   `json:"settled"`
+}
+
 // AddAccountParams are club.accounts.add's. Credential goes in and never comes back out.
 type AddAccountParams struct {
 	Provider    string `json:"provider"`
 	Credential  string `json:"credential"`
 	DisplayName string `json:"display_name,omitempty"`
+	// AsyncSync starts the account's initial sync in the background instead of blocking club.accounts.add. Used by
+	// multi-account batch pairing so Persona's 20s ui.action timeout is never hit while multiple browser accounts sync.
+	AsyncSync bool `json:"async_sync,omitempty"`
 }
 
 // RemoveAccountParams are club.accounts.remove's.
@@ -445,7 +621,81 @@ type UpdateAccountParams struct {
 	Paused           *bool   `json:"paused,omitempty"`
 	DisplayName      *string `json:"display_name,omitempty"`
 	AssistantControl *string `json:"assistant_control,omitempty"`
-	ShowQuota        *bool   `json:"show_quota,omitempty"`
+	AssistantBackend *bool   `json:"assistant_backend,omitempty"`
+	// Inbox says whether the account's chats go to Persona's Inbox (club's own addition; on unless turned off).
+	Inbox        *bool   `json:"inbox,omitempty"`
+	ShowQuota    *bool   `json:"show_quota,omitempty"`
+	QuotaDisplay *string `json:"quota_display,omitempty"`
+	// DefaultModel sets the account's default model ("" clears it to follow the service's current model).
+	DefaultModel *string `json:"default_model,omitempty"`
+}
+
+// StartSessionParams are club.sessions.start's: opens a new session with its first message.
+type StartSessionParams struct {
+	AccountID string `json:"account_id"`
+	Title     string `json:"title,omitempty"`
+	Text      string `json:"text"`
+	// Model requests switching to a specific model before sending the first message (empty uses account default / page current).
+	Model string `json:"model,omitempty"`
+}
+
+// AssistantSessionsParams are club.assistant_sessions.set's: active Persona main-assistant backing sessions.
+type AssistantSessionsParams struct {
+	SessionKeys []string `json:"session_keys"`
+}
+
+// FollowLease is a session-scoped follow-up lease authorizing the assistant to continue turns in one session.
+type FollowLease struct {
+	LeaseID         string `json:"leaseId"`
+	AccountID       string `json:"accountId"`
+	SessionKey      string `json:"sessionKey"`
+	SessionTitle    string `json:"sessionTitle,omitempty"`
+	Status          string `json:"status"`
+	CreatedAt       int64  `json:"createdAt"`
+	ExpiresAt       int64  `json:"expiresAt"`
+	MaxTurns        int    `json:"maxTurns"`
+	UsedTurns       int    `json:"usedTurns"`
+	RemainingTurns  int    `json:"remainingTurns"`
+	AllowBackground bool   `json:"allowBackground"`
+	RevokedAt       int64  `json:"revokedAt,omitempty"`
+	RevokeReason    string `json:"revokeReason,omitempty"`
+	Note            string `json:"note,omitempty"`
+}
+
+// ListFollowLeasesParams are club.leases.list's.
+type ListFollowLeasesParams struct {
+	AccountID  string `json:"account_id"`
+	ActiveOnly bool   `json:"active_only,omitempty"`
+}
+
+// ListFollowLeasesResult is club.leases.list's answer.
+type ListFollowLeasesResult struct {
+	Leases []FollowLease `json:"leases"`
+}
+
+// GrantFollowLeaseParams are club.leases.grant's.
+type GrantFollowLeaseParams struct {
+	AccountID       string `json:"account_id,omitempty"`
+	SessionKey      string `json:"session_key"`
+	TTL             string `json:"ttl,omitempty"`
+	TTLMs           int64  `json:"ttl_ms,omitempty"`
+	MaxTurns        int    `json:"max_turns"`
+	AllowBackground bool   `json:"allow_background,omitempty"`
+	Note            string `json:"note,omitempty"`
+}
+
+// RevokeFollowLeaseParams are club.leases.revoke's. Either LeaseID (single lease) or AccountID (all active leases on
+// the account) is given.
+type RevokeFollowLeaseParams struct {
+	LeaseID   string `json:"lease_id,omitempty"`
+	AccountID string `json:"account_id,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// RevokeFollowLeaseResult is club.leases.revoke's answer.
+type RevokeFollowLeaseResult struct {
+	Revoked int          `json:"revoked"`
+	Lease   *FollowLease `json:"lease,omitempty"`
 }
 
 // ReplaceCredentialParams are club.accounts.replace_credential's.
@@ -491,9 +741,11 @@ type SessionParams struct {
 
 // LiveState is club.live's answer (the gateway's AgentLiveState); Supported is false when the provider cannot say.
 type LiveState struct {
-	Supported bool `json:"supported"`
-	Running   bool `json:"running"`
-	Composing bool `json:"composing"`
+	Supported      bool   `json:"supported"`
+	Running        bool   `json:"running"`
+	Composing      bool   `json:"composing"`
+	WaitingForUser bool   `json:"waitingForUser,omitempty"`
+	LastTurnError  string `json:"lastTurnError,omitempty"`
 }
 
 // BrowserIdentity is how a browser presents itself to sign-in pages (the gateway's AgentBrowserIdentity). Club

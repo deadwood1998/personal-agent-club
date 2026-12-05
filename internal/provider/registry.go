@@ -1,10 +1,13 @@
 package provider
 
 import (
+	"errors"
+	"fmt"
+	"io"
 	"slices"
 	"sync"
 
-	"github.com/nwverse/personal-agent-club/internal/protocol"
+	"github.com/nwverse/ensemble/internal/protocol"
 )
 
 // Known are the providers club knows by name, whether or not this build can reach them. A known provider without a
@@ -13,10 +16,16 @@ var Known = []protocol.Provider{
 	{Provider: "cue", Connection: protocol.ConnectionServer},
 	{Provider: "grok_bot", Connection: protocol.ConnectionServer},
 	{Provider: "groq", Connection: protocol.ConnectionServer},
+	{Provider: "muse2api", Connection: protocol.ConnectionServer},
 	{Provider: "muse", Connection: protocol.ConnectionBrowser},
 	{Provider: "dots", Connection: protocol.ConnectionBrowser},
 	{Provider: "claude_duet", Connection: protocol.ConnectionBrowser},
 }
+
+// Builtin are the names of every provider compiled into Ensemble, registered in this build or not (Known lists only
+// those the owner is shown before they are available). No out-of-process plugin may take one of these names: the
+// accounts paired with that provider, and their credentials, would go to the plugin.
+var Builtin = []string{"cue", "grok_bot", "groq", "muse2api", "muse", "dots", "claude_duet", "gemini_tasks", "chatgpt_work", "chatgpt_chat", "echo"}
 
 // Registry holds the adapters of one club.
 type Registry struct {
@@ -34,7 +43,9 @@ func NewRegistry(adapters ...Adapter) *Registry {
 	return r
 }
 
-// Register adds or replaces an adapter.
+// Register adds or replaces an adapter. It is for the providers compiled into Ensemble, which the shells register at
+// start (a later one of the same name replaces an earlier one, as the extension does with muse2api's configured
+// address). An out-of-process plugin is added with Add, which never replaces.
 func (r *Registry) Register(a Adapter) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -42,6 +53,71 @@ func (r *Registry) Register(a Adapter) {
 		r.order = append(r.order, a.Name())
 	}
 	r.adapters[a.Name()] = a
+}
+
+// Add adds a provider that must not take the place of another: one whose name is not a valid provider name, is a
+// provider built into Ensemble (Builtin or Known, whether or not this build registered it), or is registered already, is refused.
+// It is how an out-of-process plugin is registered: a plugin never stands in for a built-in provider, so it can
+// never receive the credentials of an account paired with one.
+func (r *Registry) Add(a Adapter) error {
+	if a == nil {
+		return errors.New("provider: no provider")
+	}
+	name := a.Name()
+	if !ValidName(name) {
+		return fmt.Errorf("provider: %q is not a valid provider name", name)
+	}
+	if slices.Contains(Builtin, name) || slices.ContainsFunc(Known, func(p protocol.Provider) bool { return p.Provider == name }) {
+		return fmt.Errorf("provider: %q is a provider Ensemble has built in", name)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.adapters[name]; ok {
+		return fmt.Errorf("provider: %q is registered already", name)
+	}
+	r.adapters[name] = a
+	r.order = append(r.order, name)
+	return nil
+}
+
+// Names is every registered provider's name, in the order they were registered.
+func (r *Registry) Names() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return slices.Clone(r.order)
+}
+
+// Describe is every registered provider's descriptor, in the order they were registered.
+func (r *Registry) Describe() []Descriptor {
+	r.mu.RLock()
+	adapters := make([]Adapter, 0, len(r.order))
+	for _, name := range r.order {
+		adapters = append(adapters, r.adapters[name])
+	}
+	r.mu.RUnlock()
+	out := make([]Descriptor, 0, len(adapters))
+	for _, a := range adapters {
+		out = append(out, Describe(a))
+	}
+	return out
+}
+
+// Close closes every registered provider that holds something open (an io.Closer: an out-of-process plugin's
+// program). The registry keeps them; a closed plugin starts its program again if it is called.
+func (r *Registry) Close() error {
+	r.mu.RLock()
+	var closers []io.Closer
+	for _, name := range r.order {
+		if c, ok := r.adapters[name].(io.Closer); ok {
+			closers = append(closers, c)
+		}
+	}
+	r.mu.RUnlock()
+	var errs []error
+	for _, c := range closers {
+		errs = append(errs, c.Close())
+	}
+	return errors.Join(errs...)
 }
 
 // Get is the adapter of a provider.
@@ -83,7 +159,20 @@ func (r *Registry) List() []protocol.Provider {
 	return out
 }
 
-// HasBrowser says whether any registered adapter needs a browser (none in this version).
+// Adapters returns all registered adapters in registration order.
+func (r *Registry) Adapters() []Adapter {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]Adapter, 0, len(r.order))
+	for _, name := range r.order {
+		if a, ok := r.adapters[name]; ok {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// HasBrowser says whether any registered adapter is browser-driven (ConnectionBrowser).
 func (r *Registry) HasBrowser() bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
