@@ -16,11 +16,11 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/ext"
 
-	pac "github.com/nwverse/personal-agent-club"
-	"github.com/nwverse/personal-agent-club/internal/extension"
-	"github.com/nwverse/personal-agent-club/internal/protocol"
-	"github.com/nwverse/personal-agent-club/internal/provider"
-	"github.com/nwverse/personal-agent-club/internal/providers"
+	pac "github.com/nwverse/ensemble"
+	"github.com/nwverse/ensemble/internal/extension"
+	"github.com/nwverse/ensemble/internal/protocol"
+	"github.com/nwverse/ensemble/internal/provider"
+	"github.com/nwverse/ensemble/internal/providers"
 )
 
 // version may be set at build time (-ldflags "-X main.version=..."); by default it is the manifest's.
@@ -30,18 +30,22 @@ const usage = `personal-agent-club: personal agents as one source, for Persona a
 
 Usage:
   personal-agent-club                       run as a Persona extension (the hub starts it this way)
-  personal-agent-club serve [flags]         serve the protocol over HTTP on a unix socket (and optionally TCP)
+  personal-agent-club serve [flags]         serve the protocol over HTTP (and optional local Web Hub via -web / -demo)
+  personal-agent-club runtime [flags]       bridge club accounts into Persona's runtime.sock as an assistant runtime
   personal-agent-club import [flags] FILE   import a bundle exported from the Lark gateway into a data directory
   personal-agent-club accounts [flags]      list a space's accounts, read-only (works while serve runs)
+  personal-agent-club drive <command>       the Drive bridge on this computer: bind, list, sync-in, pull-out
   personal-agent-club version               print the version
   personal-agent-club manifest              print the Persona extension manifest
 
 Run "personal-agent-club <command> -h" for a command's flags. Provider requests go through
 $PERSONAL_AGENT_CLUB_PROXY when it is set (socks5://, socks5h://, http:// or https://), else the usual
-HTTP_PROXY / HTTPS_PROXY / NO_PROXY; $PERSONAL_AGENT_CLUB_GROQ_MODEL picks the model Groq accounts ask.
+HTTP_PROXY / HTTPS_PROXY / NO_PROXY; $PERSONAL_AGENT_CLUB_GROQ_MODEL picks the model Groq accounts ask;
+$PERSONAL_AGENT_CLUB_MUSE2API_URL (and _MODEL) add muse2api, your own muse2api server.
 `
 
 func main() {
+	applyMemoryDefaults()
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
@@ -60,6 +64,8 @@ func defaultDeps(stdout, stderr io.Writer) deps {
 	return deps{stdout: stdout, stderr: stderr, ctx: context.Background(), registry: func(demoEcho bool) (*provider.Registry, error) {
 		c := providers.FromEnv()
 		c.DemoEcho = demoEcho
+		// Each plugin is told the version it runs under in its handshake (version is set by now: runWith).
+		c.HostVersion = version
 		return providers.Registry(c)
 	}}
 }
@@ -93,10 +99,14 @@ func runWith(args []string, d deps) int {
 		return 0
 	case "serve":
 		return runServe(args[1:], d)
+	case "runtime":
+		return runRuntime(args[1:], d)
 	case "import":
 		return runImport(args[1:], d)
 	case "accounts":
 		return runAccounts(args[1:], d)
+	case "drive":
+		return runDrive(args[1:], d)
 	case "help", "-h", "--help":
 		fmt.Fprint(d.stdout, usage)
 		return 0

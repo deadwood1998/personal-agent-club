@@ -4,7 +4,9 @@
 package groq
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -12,9 +14,9 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/nwverse/personal-agent-club/internal/protocol"
-	"github.com/nwverse/personal-agent-club/internal/provider"
-	"github.com/nwverse/personal-agent-club/internal/provider/web"
+	"github.com/nwverse/ensemble/internal/protocol"
+	"github.com/nwverse/ensemble/internal/provider"
+	"github.com/nwverse/ensemble/internal/provider/web"
 )
 
 // Name is the provider's name.
@@ -71,15 +73,18 @@ type Options struct {
 	Origin string
 	// Model is the model asked; "" or an invalid id is DefaultModel.
 	Model string
-	Now   func() time.Time
+	// Timeout is how long an answer may take; 0 is 60 s.
+	Timeout time.Duration
+	Now     func() time.Time
 }
 
 // Adapter is the Groq provider.
 type Adapter struct {
-	client *http.Client
-	origin string
-	model  string
-	now    func() time.Time
+	client  *http.Client
+	origin  string
+	model   string
+	timeout time.Duration
+	now     func() time.Time
 }
 
 // New is the adapter.
@@ -93,13 +98,36 @@ func New(o Options) *Adapter {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	return &Adapter{client: o.Client, origin: strings.TrimRight(o.Origin, "/"), model: Model(o.Model), now: o.Now}
+	if o.Timeout <= 0 {
+		o.Timeout = answerTimeout
+	}
+	return &Adapter{client: o.Client, origin: strings.TrimRight(o.Origin, "/"), model: Model(o.Model), timeout: o.Timeout,
+		now: o.Now}
 }
 
 var (
-	_ provider.Adapter       = (*Adapter)(nil)
-	_ provider.HistoryWanter = (*Adapter)(nil)
+	_ provider.Adapter            = (*Adapter)(nil)
+	_ provider.HistoryWanter      = (*Adapter)(nil)
+	_ provider.ToolCaller         = (*Adapter)(nil)
+	_ provider.Provider           = (*Adapter)(nil)
+	_ provider.CapabilityDeclarer = (*Adapter)(nil)
+	_ provider.Describer          = (*Adapter)(nil)
 )
+
+// Capabilities declares what Groq offers: exactly the capability interfaces its type has (its tests check the two
+// agree), written out so that a capability is offered because it was decided, not because a method happened to match
+// an interface.
+func (a *Adapter) Capabilities() []provider.Capability {
+	return []provider.Capability{
+		provider.CapTools,
+		provider.CapHistory,
+	}
+}
+
+// Describe is how Groq introduces itself; provider.Describe fills in its name, connection and capabilities.
+func (a *Adapter) Describe() provider.Descriptor {
+	return provider.Descriptor{Label: "Groq", Origin: provider.OriginBuiltin}
+}
 
 func (a *Adapter) Name() string       { return Name }
 func (a *Adapter) Connection() string { return protocol.ConnectionServer }
@@ -121,7 +149,7 @@ func (a *Adapter) Verify(ctx context.Context, key string) (provider.RemoteAccoun
 	}
 	for _, row := range web.Records(web.Record(r.Data)["data"]) {
 		if web.Text(row["id"]) == a.model {
-			return provider.RemoteAccount{ExternalAccountID: "groq", DisplayName: "Groq", Quota: Quota(r.Header, a.now())}, nil
+			return provider.RemoteAccount{ExternalAccountID: "groq", Quota: Quota(r.Header, a.now())}, nil
 		}
 	}
 	return provider.RemoteAccount{}, &provider.Error{Code: "MODEL_UNAVAILABLE"}
@@ -147,7 +175,7 @@ func (a *Adapter) Send(ctx context.Context, key string, _ provider.SessionRef, m
 		messages[i] = map[string]string{"role": t.Role, "content": t.Text}
 	}
 	r := web.Request(ctx, a.client, http.MethodPost, a.origin+"/chat/completions", headers(key),
-		map[string]any{"model": a.model, "messages": messages}, answerTimeout)
+		map[string]any{"model": a.model, "messages": messages}, a.timeout)
 	if !r.OK && r.Transport {
 		return provider.SendResult{Status: provider.Unconfirmed, Error: "SEND_UNCONFIRMED"}, nil
 	}
@@ -172,6 +200,101 @@ func (a *Adapter) Send(ctx context.Context, key string, _ provider.SessionRef, m
 	}, Quota: Quota(r.Header, a.now())}, nil
 }
 
+// CallTools runs one OpenAI-compatible chat completion step with function calling tools.
+func (a *Adapter) CallTools(ctx context.Context, key string, turns []provider.ToolTurn, tools []provider.ToolDef) (provider.ToolStepResult, error) {
+	messages := make([]map[string]any, 0, len(turns))
+	for _, t := range turns {
+		m := map[string]any{"role": t.Role}
+		switch t.Role {
+		case protocol.RoleTool:
+			m["tool_call_id"] = t.ToolCallID
+			if t.ToolName != "" {
+				m["name"] = t.ToolName
+			}
+			m["content"] = t.Content
+		case protocol.RoleAssistant:
+			m["content"] = t.Content
+			if len(t.ToolCalls) > 0 {
+				tcs := make([]map[string]any, 0, len(t.ToolCalls))
+				for _, tc := range t.ToolCalls {
+					args := strings.TrimSpace(string(tc.Args))
+					if args == "" {
+						args = "{}"
+					}
+					tcs = append(tcs, map[string]any{
+						"id":   tc.ID,
+						"type": "function",
+						"function": map[string]any{
+							"name":      tc.Name,
+							"arguments": args,
+						},
+					})
+				}
+				m["tool_calls"] = tcs
+			}
+		default:
+			m["content"] = t.Content
+		}
+		messages = append(messages, m)
+	}
+	payload := map[string]any{
+		"model":    a.model,
+		"messages": messages,
+	}
+	if len(tools) > 0 {
+		encoded := make([]map[string]any, 0, len(tools))
+		for _, td := range tools {
+			schema := bytes.TrimSpace(td.InputSchema)
+			if len(schema) == 0 || !json.Valid(schema) {
+				schema = json.RawMessage(`{"type":"object","properties":{}}`)
+			}
+			encoded = append(encoded, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        td.Name,
+					"description": td.Description,
+					"parameters":  schema,
+				},
+			})
+		}
+		payload["tools"] = encoded
+	}
+	r := web.Request(ctx, a.client, http.MethodPost, a.origin+"/chat/completions", headers(key), payload, a.timeout)
+	if !r.OK {
+		return provider.ToolStepResult{}, web.ReadError(r)
+	}
+	var choice map[string]any
+	if c := web.Records(web.Record(r.Data)["choices"]); len(c) > 0 {
+		choice = c[0]
+	}
+	msg := web.Record(choice["message"])
+	var toolCalls []provider.ToolCall
+	for i, rawTC := range web.Records(msg["tool_calls"]) {
+		fn := web.Record(rawTC["function"])
+		name := strings.TrimSpace(web.Text(fn["name"]))
+		if name == "" {
+			continue
+		}
+		id := strings.TrimSpace(web.Text(rawTC["id"]))
+		if id == "" {
+			id = "call_" + strconv.Itoa(i+1)
+		}
+		argsStr := strings.TrimSpace(web.Text(fn["arguments"]))
+		var args json.RawMessage
+		if argsStr != "" && json.Valid([]byte(argsStr)) {
+			args = json.RawMessage(argsStr)
+		} else {
+			args = json.RawMessage(`{}`)
+		}
+		toolCalls = append(toolCalls, provider.ToolCall{ID: id, Name: name, Args: args})
+	}
+	return provider.ToolStepResult{
+		Content:   strings.TrimSpace(web.Text(msg["content"])),
+		ToolCalls: toolCalls,
+		Quota:     Quota(r.Header, a.now()),
+	}, nil
+}
+
 // Quota reads Groq's rate limit headers: requests per day and tokens per minute, each with its limit, what is left
 // and when it resets. A dimension whose headers are missing or unreadable is left out.
 func Quota(h http.Header, now time.Time) []provider.QuotaReading {
@@ -186,7 +309,7 @@ func Quota(h http.Header, now time.Time) []provider.QuotaReading {
 			continue
 		}
 		q := provider.QuotaReading{Kind: d.kind, Limit: limit, Remaining: left, Window: d.window}
-		if reset, err := time.ParseDuration(h.Get("x-ratelimit-reset-" + d.suffix)); err == nil && reset >= 0 {
+		if reset, err := time.ParseDuration(h.Get("x-ratelimit-reset-" + d.suffix)); err == nil && reset > 0 {
 			q.ResetsAt = now.Add(reset).UnixMilli()
 		}
 		out = append(out, q)
